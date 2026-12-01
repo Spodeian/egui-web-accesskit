@@ -682,13 +682,17 @@ impl TreeChangeHandler for DeltaCollector<'_> {
             return;
         }
         let new_spec = map_node(new_node);
-        if self.specs.get(&new_spec.id) != Some(&new_spec) {
+        let old_spec = self.specs.get(&new_spec.id);
+        // A recreated element (e.g. `div` -> `button`) must re-place its children, since
+        // leaf tags hoist them out of the element instead of nesting them.
+        let tag_changed = old_spec.is_some_and(|old| old.tag != new_spec.tag);
+        if old_spec != Some(&new_spec) {
             let old = self.specs.insert(new_spec.id, new_spec.clone());
             self.delta.upserts.push((old, new_spec));
         }
         let old_children = collect_dom_children(old_node);
         let new_children = collect_dom_children(new_node);
-        if old_children != new_children {
+        if old_children != new_children || (tag_changed && !new_children.is_empty()) {
             self.delta
                 .children_ops
                 .push((new_node.locate().0, new_children));
@@ -804,6 +808,48 @@ mod tests {
 
     use super::*;
     use egui::accesskit::{Node as AccessKitNode, Tree as AccessKitTreeInfo};
+
+    #[test]
+    fn tag_change_re_emits_unchanged_children() {
+        let (root_id, label_id, icon_id) = (NodeId(1), NodeId(2), NodeId(3));
+        let label_node = |url: Option<&str>| {
+            let mut n = AccessKitNode::new(Role::Label);
+            n.set_children(vec![icon_id]);
+            if let Some(url) = url {
+                n.set_url(url);
+            }
+            n
+        };
+        let mut root = AccessKitNode::new(Role::Window);
+        root.set_children(vec![label_id]);
+        let mut icon = AccessKitNode::new(Role::Image);
+        icon.set_label("icon");
+
+        let mut bridge = TreeBridge::new();
+        bridge.apply_update(TreeUpdate {
+            nodes: vec![
+                (root_id, root),
+                (label_id, label_node(None)),
+                (icon_id, icon),
+            ],
+            tree: Some(AccessKitTreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        // Same children, but the label becomes a link (`<span>` -> leaf `<a>`).
+        let ops = bridge.apply_update(TreeUpdate {
+            nodes: vec![(label_id, label_node(Some("https://example.com")))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+
+        assert_eq!(find_upsert(&ops, |s| s.id == label_id).tag, DomTag::Anchor);
+        assert!(ops.contains(&DomOp::SetChildren {
+            parent: label_id,
+            children: vec![icon_id],
+        }));
+    }
 
     fn find_upsert(ops: &[DomOp], pred: impl Fn(&DomNodeSpec) -> bool) -> &DomNodeSpec {
         ops.iter()

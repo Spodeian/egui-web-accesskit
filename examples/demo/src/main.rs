@@ -63,6 +63,10 @@ struct DemoApp {
     mirror_on: bool,
     /// Level of the "Section heading" (2 or 3). Changing it recreates the heading's element.
     section_level: u8,
+    /// Shows a floating `egui::Window` (set by `?window=1`), whose controls mirror inside a
+    /// positioned region.
+    show_window: bool,
+    window_clicks: u32,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -94,6 +98,8 @@ impl Default for DemoApp {
             torn_down: false,
             mirror_on: true,
             section_level: 2,
+            show_window: false,
+            window_clicks: 0,
         }
     }
 }
@@ -373,6 +379,17 @@ impl eframe::App for DemoApp {
                 });
             }
         });
+
+        if self.show_window {
+            egui::Window::new("Tools")
+                .default_pos([420.0, 260.0])
+                .show(ui.ctx(), |ui| {
+                    if ui.button("Window action").clicked() {
+                        self.window_clicks += 1;
+                    }
+                    ui.label(format!("Window clicked {} times", self.window_clicks));
+                });
+        }
     }
 }
 
@@ -413,6 +430,7 @@ fn main() {
         let lazy_mode = search.contains("lazy=1");
         let teardown_mode = search.contains("teardown=1");
         let mirror_on = !search.contains("bridge=off");
+        let show_window = search.contains("window=1");
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -449,6 +467,7 @@ fn main() {
                     }
                     let mut app = DemoApp {
                         mirror_on,
+                        show_window,
                         ..DemoApp::default()
                     };
                     if teardown_mode {
