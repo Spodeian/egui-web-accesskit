@@ -24,6 +24,16 @@ The crate versions mirror `egui`'s minor version:
 - Typing and Backspace in text fields no longer rewrite `aria-label` on every keystroke, which screen readers announced again (for example as "blank" once the field was empty).
 - Password fields no longer expose three mask glyphs per character. The DOM mask is now ASCII `*`, which Chromium exposes as one glyph per character.
 - `aria-autocomplete` is no longer emitted by default. It is mirrored only when the application sets `Node::set_auto_complete`.
+- Links whose URL has a multi-byte character near the start (for example `日本語のページ`) no longer panic the wasm module while the `href` scheme is checked.
+- Typing or deleting a `*` in the middle of a password field now edits at the caret. Before, it was applied at the end of the password, because a run of `*` masks gave no position.
+- A mirrored checkbox or radio button whose state egui keeps after a click (for example an indeterminate checkbox) now returns to egui's state. Before, it kept the browser's toggled `checked` value.
+- Updating a list item, heading, link, label or text-bearing cell that has mirrored child elements no longer detaches those children from the DOM.
+- Controls inside an `egui::Window` are now mirrored at their real position. The window mirrors as a positioned `<section>`, and `position: absolute` children added its offset a second time, which misplaced screen reader highlights and touch exploration. Mirrored elements now use `position: fixed`, which resolves against the overlay.
+- The mirror now realigns when content above the canvas changes the document's size, not only on scroll, window resize or canvas resize.
+- With nested modal dialogs, the innermost dialog is now treated as the top one for the `inert` background and the `Tab` focus trap.
+- An element recreated while a modal is open (for example a background heading that changes level) is now made `inert` again.
+- Moving DOM focus into a text field no longer replaces the selection there with egui's cursor-at-end. egui resets its cursor when it gains focus, and the bridge wrote that back over a selection the user, the browser or a screen reader had just made. This also caused the intermittent "full selection" failure in the main end-to-end test.
+- When a node changes between a container tag and a leaf tag (for example a label that becomes a link), its children are now moved to match. Before, they could stay nested inside a `<button>` or `<a>`, or stay hoisted with a stale `aria-controls`.
 
 ### Testing & Demo
 - Added Playwright regression tests for keyboard dialog focus, Backspace attribute churn, password mask exposure, and `aria-autocomplete`. `PW_CHROME_PATH` selects a specific Chromium binary for `npm test`.
