@@ -180,7 +180,7 @@ pub(crate) fn drain_pending_events(
                 }
                 PendingDomEvent::SetValue { target_node, value } => {
                     if bridge.tree.supports_text_edit_actions(target_node) {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.push(egui::Event::AccessKitActionRequest(set_value_action(
                             target_node,
                             value,
@@ -194,7 +194,7 @@ pub(crate) fn drain_pending_events(
                     ) {
                         deferred.push(PendingDomEvent::SetValue { target_node, value });
                     } else {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.extend(TreeBridge::fallback_set_value_events(value));
                     }
                 }
@@ -212,7 +212,7 @@ pub(crate) fn drain_pending_events(
                         ) {
                             out.push(egui::Event::AccessKitActionRequest(req));
                         }
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.push(egui::Event::AccessKitActionRequest(
                             replace_selected_text_action(target_node, text),
                         ));
@@ -230,7 +230,7 @@ pub(crate) fn drain_pending_events(
                             text,
                         });
                     } else {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.extend(bridge.tree.fallback_replace_range_events(
                             target_node,
                             anchor_utf16,
@@ -425,7 +425,7 @@ pub(crate) struct WebDomBridge {
     dom_owned_selection: Rc<RefCell<HashSet<NodeId>>>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
     password_prev: HashMap<NodeId, String>,
-    pending_text_reconcile: HashSet<NodeId>,
+    pending_reconcile: HashSet<NodeId>,
     dom_action_in_flight: bool,
     deferred_focus_target: Option<NodeId>,
     viewport_dirty: bool,
@@ -551,7 +551,7 @@ impl WebDomBridge {
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
             password_prev: HashMap::new(),
-            pending_text_reconcile: HashSet::new(),
+            pending_reconcile: HashSet::new(),
             dom_action_in_flight: false,
             deferred_focus_target: None,
             viewport_dirty: true,
@@ -614,6 +614,11 @@ impl WebDomBridge {
             }) as Box<dyn FnMut()>);
             if let Ok(observer) = ResizeObserver::new(closure.as_ref().unchecked_ref()) {
                 observer.observe(canvas);
+                // Content inserted or removed above the canvas moves it without resizing it;
+                // that usually resizes the document, so watch that too.
+                if let Some(root) = self.document.document_element() {
+                    observer.observe(&root);
+                }
                 self.resize_observer = Some(ActiveResizeObserver {
                     observer,
                     _closure: closure,
@@ -653,6 +658,13 @@ impl WebDomBridge {
                     {
                         bridge.password_prev.insert(node_id, val);
                     }
+                    if InteractionKind::from_spec(spec) == InteractionKind::Text
+                        && supports_dom_selection(spec)
+                    {
+                        // egui moves its cursor to the end when it gains focus; keep the
+                        // selection the user or browser made in the DOM instead.
+                        bridge.dom_owned_selection.borrow_mut().insert(node_id);
+                    }
                     spec.focusable && !spec.disabled && Some(node_id) != bridge.tree.root_id()
                 })
                 .unwrap_or(false);
@@ -689,8 +701,15 @@ impl WebDomBridge {
             };
             let clickable_anchor = try_with_bridge_mut(id, |bridge| {
                 let spec = bridge.tree.spec(node_id)?;
-                (InteractionKind::from_spec(spec) == InteractionKind::Click)
-                    .then_some(spec.tag == DomTag::Anchor)
+                if InteractionKind::from_spec(spec) != InteractionKind::Click {
+                    return None;
+                }
+                if spec.tag == DomTag::Input {
+                    // The browser toggles `checked` natively; resync after egui handles the
+                    // click in case it keeps the old state (e.g. indeterminate checkboxes).
+                    bridge.pending_reconcile.insert(node_id);
+                }
+                Some(spec.tag == DomTag::Anchor)
             })
             .flatten();
             if let Some(is_anchor) = clickable_anchor {
@@ -800,16 +819,14 @@ impl WebDomBridge {
                             return;
                         }
                         composing.borrow_mut().remove(&node_id);
-                        if let Some(new_val) = read_text_value(&target)
-                            && let Some(pw) = commit_text_value(
-                                &new_val,
-                                node_id,
-                                is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
-                                &dom_owned,
-                                &queue,
-                                &wakeup,
-                            )
-                        {
+                        if let Some(pw) = commit_text_value(
+                            &target,
+                            node_id,
+                            is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
+                            &dom_owned,
+                            &queue,
+                            &wakeup,
+                        ) {
                             try_with_bridge_mut(id, |bridge| {
                                 bridge.password_prev.insert(node_id, pw);
                             });
@@ -856,16 +873,14 @@ impl WebDomBridge {
                 if let Some((is_pw, prev_pw)) = text_info {
                     event.stop_propagation();
                     composing.borrow_mut().remove(&node_id);
-                    if let Some(new_val) = read_text_value(&target)
-                        && let Some(pw) = commit_text_value(
-                            &new_val,
-                            node_id,
-                            is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
-                            &dom_owned,
-                            &queue,
-                            &wakeup,
-                        )
-                    {
+                    if let Some(pw) = commit_text_value(
+                        &target,
+                        node_id,
+                        is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
+                        &dom_owned,
+                        &queue,
+                        &wakeup,
+                    ) {
                         try_with_bridge_mut(id, |bridge| {
                             bridge.password_prev.insert(node_id, pw);
                         });
@@ -888,14 +903,7 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let ok = try_with_bridge_mut(id, |bridge| {
-                    bridge.tree.spec(node_id).is_some_and(|s| {
-                        InteractionKind::from_spec(s) == InteractionKind::Text
-                            && supports_dom_selection(s)
-                    })
-                })
-                .unwrap_or(false);
-                if ok {
+                if is_selectable_text(id, node_id) {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -923,14 +931,7 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let ok = try_with_bridge_mut(id, |bridge| {
-                    bridge.tree.spec(node_id).is_some_and(|s| {
-                        InteractionKind::from_spec(s) == InteractionKind::Text
-                            && supports_dom_selection(s)
-                    })
-                })
-                .unwrap_or(false);
-                if ok {
+                if is_selectable_text(id, node_id) {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -1123,7 +1124,7 @@ impl WebDomBridge {
             }
         }
 
-        self.reconcile_text_inputs();
+        self.reconcile_inputs();
         self.sync_modal_inert();
 
         // `sync_modal_inert` marks the opener `inert`, which makes the browser drop DOM focus to
@@ -1259,7 +1260,7 @@ impl WebDomBridge {
         self.dom_owned_selection.borrow_mut().clear();
         self.composing_nodes.borrow_mut().clear();
         self.password_prev.clear();
-        self.pending_text_reconcile.clear();
+        self.pending_reconcile.clear();
         self.hoisted_children.clear();
         self.elements.clear();
         self.tree = TreeBridge::new();
@@ -1272,18 +1273,21 @@ impl WebDomBridge {
             .is_ok_and(|q| q.iter().any(|ev| ev.targets_text_state(id)))
     }
 
-    fn reconcile_text_inputs(&mut self) {
-        if self.pending_text_reconcile.is_empty() {
+    fn reconcile_inputs(&mut self) {
+        if self.pending_reconcile.is_empty() {
             return;
         }
-        let ids: Vec<NodeId> = self.pending_text_reconcile.drain().collect();
+        let ids: Vec<NodeId> = self.pending_reconcile.drain().collect();
         for id in ids {
             if self.composing_nodes.borrow().contains(&id) || self.has_pending_text_event(id) {
-                self.pending_text_reconcile.insert(id);
+                self.pending_reconcile.insert(id);
                 continue;
             }
             if let (Some(el), Some(spec)) = (self.elements.get(&id), self.tree.spec(id)) {
                 sync_text_element_value(el, spec);
+                if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
+                    sync_checked(input, spec.toggled);
+                }
             }
         }
     }
@@ -1359,23 +1363,16 @@ impl WebDomBridge {
                 .filter(|el| self.container.contains(Some(el.as_ref())))
                 .cloned();
         }
-        let mut stack = Vec::new();
-        let mut child = self.container.first_element_child();
-        while let Some(el) = child {
-            child = el.next_element_sibling();
-            stack.push(el);
-        }
-        while let Some(el) = stack.pop() {
-            if parse_node_id(&el).is_some_and(|id| self.modal_nodes.contains(&id)) {
-                return Some(el);
-            }
-            let mut c = el.first_element_child();
-            while let Some(inner) = c {
-                c = inner.next_element_sibling();
-                stack.push(inner);
-            }
-        }
-        None
+        // Last in document order wins: a later sibling or a dialog nested inside another
+        // dialog is the one on top.
+        let list = self
+            .container
+            .query_selector_all("[aria-modal='true']")
+            .ok()?;
+        (0..list.length())
+            .rev()
+            .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+            .find(|el| parse_node_id(el).is_some_and(|id| self.modal_nodes.contains(&id)))
     }
 
     fn reapply_all_bounds(&mut self, scale: (f64, f64)) {
@@ -1509,6 +1506,10 @@ impl WebDomBridge {
         let tag_changed = old_spec.is_some_and(|old| element_tag_name(old) != desired_tag);
 
         let created = tag_changed || !self.elements.contains_key(&id);
+        if tag_changed && !self.modal_nodes.is_empty() {
+            // The replacement element does not inherit `inert`; recompute the modal background.
+            self.modal_dirty = true;
+        }
         let element = if created {
             let Ok(new_el) = self.document.create_element(desired_tag) else {
                 return;
@@ -1642,6 +1643,13 @@ impl WebDomBridge {
             return;
         }
 
+        // Parent switched from a leaf tag: its children now nest normally (moved below).
+        if self.hoisted_children.remove(&parent).is_some()
+            && let Some(parent_spec) = self.tree.spec(parent)
+        {
+            sync_disclosure_attrs(&parent_el, parent_spec, None, self.bridge_id);
+        }
+
         let parent_node: &web_sys::Node = parent_el.as_ref();
         let expected: Vec<&web_sys::Node> = children
             .iter()
@@ -1674,7 +1682,7 @@ impl WebDomBridge {
         self.password_prev.remove(&id);
         self.dom_owned_selection.borrow_mut().remove(&id);
         self.composing_nodes.borrow_mut().remove(&id);
-        self.pending_text_reconcile.remove(&id);
+        self.pending_reconcile.remove(&id);
         if self.deferred_focus_target == Some(id) {
             self.deferred_focus_target = None;
         }
@@ -1764,18 +1772,22 @@ fn first_focusable_within(root: &Element) -> Option<Element> {
     root.query_selector(FOCUSABLE_SELECTOR).ok().flatten()
 }
 
+/// Queues the DOM text of `target` for egui. Returns the new DOM value for password fields,
+/// which the caller stores as the next diff baseline.
 fn commit_text_value(
-    new_val: &str,
+    target: &Element,
     id: NodeId,
     prev_pw: Option<&str>,
     owned_selection: &RefCell<HashSet<NodeId>>,
     queue: &ActionQueue,
     wakeup: &RepaintWakeup,
 ) -> Option<String> {
+    let new_val = read_text_value(target)?;
     if let Some(prev) = prev_pw
         && new_val.chars().any(is_password_mask_char)
     {
-        let (anchor_utf16, focus_utf16, inserted) = password_diff_utf16(prev, new_val);
+        let caret = read_dom_selection(target).map(|(anchor, focus)| anchor.max(focus));
+        let (anchor_utf16, focus_utf16, inserted) = password_diff_utf16(prev, &new_val, caret);
         push_text_event(
             queue,
             wakeup,
@@ -1788,20 +1800,21 @@ fn commit_text_value(
             },
             false,
         );
-        return Some(new_val.to_owned());
+        return Some(new_val);
     }
     owned_selection.borrow_mut().insert(id);
+    let next_prev = prev_pw.map(|_| new_val.clone());
     push_text_event(
         queue,
         wakeup,
         id,
         PendingDomEvent::SetValue {
             target_node: id,
-            value: new_val.to_owned(),
+            value: new_val,
         },
         true,
     );
-    prev_pw.map(|_| new_val.to_owned())
+    next_prev
 }
 
 fn parse_node_id(element: &Element) -> Option<NodeId> {
@@ -1853,6 +1866,15 @@ fn element_tag_name(spec: &DomNodeSpec) -> &'static str {
     } else {
         spec.tag.as_str()
     }
+}
+
+fn is_selectable_text(bridge_id: u64, node_id: NodeId) -> bool {
+    try_with_bridge_mut(bridge_id, |bridge| {
+        bridge.tree.spec(node_id).is_some_and(|s| {
+            InteractionKind::from_spec(s) == InteractionKind::Text && supports_dom_selection(s)
+        })
+    })
+    .unwrap_or(false)
 }
 
 fn supports_dom_selection(spec: &DomNodeSpec) -> bool {
@@ -2010,11 +2032,17 @@ fn push_text_event(
 }
 
 fn safe_href(url: Option<&str>) -> &str {
+    // Compare bytes: slicing the `&str` at a fixed index panics on non-ASCII URLs.
+    let has_scheme = |u: &str, scheme: &str| {
+        u.as_bytes()
+            .get(..scheme.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(scheme.as_bytes()))
+    };
     match url {
         Some(u)
-            if u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://")
-                || u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://")
-                || u.len() >= 7 && u[..7].eq_ignore_ascii_case("mailto:")
+            if ["https://", "http://", "mailto:"]
+                .iter()
+                .any(|s| has_scheme(u, s))
                 || u.starts_with('#') =>
         {
             u
@@ -2050,20 +2078,32 @@ fn dom_password_mask(val: &str) -> String {
         .collect()
 }
 
-fn password_diff_utf16(old: &str, new: &str) -> (usize, usize, String) {
+/// Diffs two masked password values into `(start, end, inserted)` UTF-16 replacement data.
+///
+/// `caret` is the DOM caret after the edit. Typing, pasting and deleting leave the text after
+/// the caret untouched, which pins where the edit ends; without it a run of identical mask
+/// glyphs (e.g. typing `*` between `*`s) would be misread as an edit at the end.
+fn password_diff_utf16(old: &str, new: &str, caret: Option<usize>) -> (usize, usize, String) {
     let old_u16: Vec<u16> = old.encode_utf16().collect();
     let new_u16: Vec<u16> = new.encode_utf16().collect();
     let min_len = old_u16.len().min(new_u16.len());
+    let caret_suffix = caret
+        .and_then(|c| new_u16.len().checked_sub(c))
+        .filter(|&s| s <= min_len && old_u16[old_u16.len() - s..] == new_u16[new_u16.len() - s..]);
+    let prefix_limit = min_len - caret_suffix.unwrap_or(0);
     let mut prefix = 0;
-    while prefix < min_len && old_u16[prefix] == new_u16[prefix] {
+    while prefix < prefix_limit && old_u16[prefix] == new_u16[prefix] {
         prefix += 1;
     }
-    let mut suffix = 0;
-    while prefix + suffix < min_len
-        && old_u16[old_u16.len() - 1 - suffix] == new_u16[new_u16.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
+    let suffix = caret_suffix.unwrap_or_else(|| {
+        let mut suffix = 0;
+        while prefix + suffix < min_len
+            && old_u16[old_u16.len() - 1 - suffix] == new_u16[new_u16.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        suffix
+    });
     let inserted = String::from_utf16_lossy(&new_u16[prefix..new_u16.len() - suffix]);
     (prefix, old_u16.len() - suffix, inserted)
 }
@@ -2167,6 +2207,17 @@ fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
         if textarea_el.value() != val {
             textarea_el.set_value(val);
         }
+    }
+}
+
+fn sync_checked(input: &HtmlInputElement, toggled: Option<Toggled>) {
+    let mixed = toggled == Some(Toggled::Mixed);
+    let checked = toggled == Some(Toggled::True);
+    if input.indeterminate() != mixed {
+        input.set_indeterminate(mixed);
+    }
+    if input.checked() != checked {
+        input.set_checked(checked);
     }
 }
 
@@ -2452,37 +2503,10 @@ fn apply_dom_attributes(
         );
     }
 
+    // `disabled` / `readonly` are reflected attributes, already written above.
     if let Some(input_el) = element.dyn_ref::<HtmlInputElement>() {
-        if old.is_none_or(|o| o.disabled != spec.disabled) {
-            input_el.set_disabled(spec.disabled);
-        }
-        if old.is_none_or(|o| o.read_only != spec.read_only) {
-            input_el.set_read_only(spec.read_only);
-        }
         if old.is_none_or(|o| o.toggled != spec.toggled) {
-            match spec.toggled {
-                Some(Toggled::True) => {
-                    input_el.set_indeterminate(false);
-                    if !input_el.checked() {
-                        input_el.set_checked(true);
-                    }
-                }
-                Some(Toggled::False) => {
-                    input_el.set_indeterminate(false);
-                    if input_el.checked() {
-                        input_el.set_checked(false);
-                    }
-                }
-                Some(Toggled::Mixed) => {
-                    input_el.set_indeterminate(true);
-                    if input_el.checked() {
-                        input_el.set_checked(false);
-                    }
-                }
-                None => {
-                    input_el.set_indeterminate(false);
-                }
-            }
+            sync_checked(input_el, spec.toggled);
         }
         if spec.input_type == Some("range") || spec.aria_role == Some("spinbutton") {
             if old.is_none_or(|o| o.numeric_step != spec.numeric_step) {
@@ -2515,17 +2539,11 @@ fn apply_dom_attributes(
         } else if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if let Some(textarea_el) = element.dyn_ref::<HtmlTextAreaElement>() {
-        if old.is_none_or(|o| o.disabled != spec.disabled) {
-            textarea_el.set_disabled(spec.disabled);
-        }
-        if old.is_none_or(|o| o.read_only != spec.read_only) {
-            textarea_el.set_read_only(spec.read_only);
-        }
+    } else if element.has_type::<HtmlTextAreaElement>() {
         if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if matches!(
+    } else if (matches!(
         spec.tag,
         DomTag::Span | DomTag::Heading | DomTag::Anchor | DomTag::ListItem
     ) || (spec.tag == DomTag::Button && effective_role == Some("combobox"))
@@ -2542,8 +2560,10 @@ fn apply_dom_attributes(
                         | "rowheader"
                         | "tooltip"
                 )
-            )
-            && element.first_element_child().is_none())
+            )))
+        // `set_text_content` would detach mirrored child elements, and `set_children`
+        // only re-inserts them when the child list itself changes.
+        && element.first_element_child().is_none()
     {
         let text = spec
             .value
@@ -2569,7 +2589,10 @@ fn apply_bounds(
     let style = html.style();
     if let Some(bounds) = bounds {
         if old_bounds.is_none() {
-            let _ = style.set_property("position", "absolute");
+            // Bounds are canvas-relative. `fixed` resolves against the overlay (its `contain`
+            // makes it the containing block) instead of a bounded ancestor such as an
+            // `egui::Window` region, which `absolute` would add a second time.
+            let _ = style.set_property("position", "fixed");
         }
         if old_bounds.is_none_or(|o| o.x0 != bounds.x0 || o.y0 != bounds.y0) {
             let _ = set_px(&style, buf, "left", bounds.x0 * scale.0);
@@ -2613,16 +2636,7 @@ fn add_listener(
     event_type: &'static str,
     handler: impl FnMut(Event) + 'static,
 ) -> Option<AttachedListener> {
-    let closure = Closure::wrap(Box::new(handler) as Box<dyn FnMut(Event)>);
-    target
-        .add_event_listener_with_callback(event_type, closure.as_ref().unchecked_ref())
-        .ok()?;
-    Some(AttachedListener {
-        target: target.clone(),
-        event_type,
-        capture: false,
-        closure,
-    })
+    add_listener_with_options(target, event_type, false, false, handler)
 }
 
 fn add_listener_with_options(
@@ -2739,11 +2753,53 @@ mod tests {
     #[wasm_bindgen_test]
     fn password_diff_reports_insertions_replacements_and_deletions_in_utf16() {
         // Typed at the end: insert "x" at offset 3, nothing replaced.
-        assert_eq!(password_diff_utf16("***", "***x"), (3, 3, "x".to_owned()));
+        assert_eq!(
+            password_diff_utf16("***", "***x", None),
+            (3, 3, "x".to_owned())
+        );
         // Last character replaced.
-        assert_eq!(password_diff_utf16("**a", "**b"), (2, 3, "b".to_owned()));
+        assert_eq!(
+            password_diff_utf16("**a", "**b", None),
+            (2, 3, "b".to_owned())
+        );
         // Backspace: the trailing mask is removed.
-        assert_eq!(password_diff_utf16("***", "**"), (2, 3, String::new()));
+        assert_eq!(
+            password_diff_utf16("***", "**", None),
+            (2, 3, String::new())
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn password_diff_uses_the_caret_to_place_edits_inside_mask_runs() {
+        // `*` typed after the first character: without the caret this reads as an append.
+        assert_eq!(
+            password_diff_utf16("***", "****", Some(2)),
+            (1, 1, "*".to_owned())
+        );
+        // Backspace in the middle removes the character before the caret.
+        assert_eq!(
+            password_diff_utf16("****", "***", Some(1)),
+            (1, 2, String::new())
+        );
+        // A caret that contradicts the values falls back to the plain diff.
+        assert_eq!(
+            password_diff_utf16("***", "***x", Some(0)),
+            (3, 3, "x".to_owned())
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn safe_href_allows_listed_schemes_and_never_panics_on_non_ascii() {
+        assert_eq!(
+            safe_href(Some("HTTPS://example.com")),
+            "HTTPS://example.com"
+        );
+        assert_eq!(safe_href(Some("mailto:a@b.c")), "mailto:a@b.c");
+        assert_eq!(safe_href(Some("#top")), "#top");
+        assert_eq!(safe_href(Some("javascript:alert(1)")), "#");
+        assert_eq!(safe_href(None), "#");
+        // Byte 7 / 8 falls inside a 3-byte char; `&u[..8]` used to panic here.
+        assert_eq!(safe_href(Some("日本語のページ")), "#");
     }
 
     #[wasm_bindgen_test]
