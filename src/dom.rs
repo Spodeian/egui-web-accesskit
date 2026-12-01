@@ -428,6 +428,8 @@ pub(crate) struct WebDomBridge {
     /// updates later depending on the egui version; the expiry stops a stale flag from
     /// overriding a later egui-driven selection change.
     focus_owned_selection: HashMap<NodeId, u8>,
+    /// Elements given a temporary `tabindex="-1"` so a dialog or the root region can hold focus.
+    placeholder_focus: Vec<Element>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
     password_prev: HashMap<NodeId, String>,
     pending_reconcile: HashSet<NodeId>,
@@ -555,6 +557,7 @@ impl WebDomBridge {
             syncing_selection: Rc::new(Cell::new(false)),
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
             focus_owned_selection: HashMap::new(),
+            placeholder_focus: Vec::new(),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
             password_prev: HashMap::new(),
             pending_reconcile: HashSet::new(),
@@ -1146,6 +1149,9 @@ impl WebDomBridge {
             self.restore_focus_after_modal();
         }
         self.settle_modal_focus();
+        if !self.modal_focus_pending && !self.activation_focus_pending {
+            self.release_placeholder_focus();
+        }
 
         if scale_changed {
             self.reapply_all_bounds(scale);
@@ -1155,6 +1161,38 @@ impl WebDomBridge {
             *left > 0
         });
         self.dom_action_in_flight = false;
+    }
+
+    /// Lets a normally unfocusable dialog or root element hold focus until a real control can.
+    fn make_placeholder_focusable(&mut self, el: &Element) {
+        let _ = el.set_attribute("tabindex", "-1");
+        if !self.placeholder_focus.contains(el) {
+            self.placeholder_focus.push(el.clone());
+        }
+    }
+
+    /// Restores the `tabindex` of placeholders that no longer hold focus.
+    fn release_placeholder_focus(&mut self) {
+        if self.placeholder_focus.is_empty() {
+            return;
+        }
+        let active = active_element_for(self.container.as_ref(), &self.document);
+        let mut kept = Vec::new();
+        for el in self.placeholder_focus.drain(..) {
+            if active.as_ref() == Some(&el) {
+                kept.push(el);
+                continue;
+            }
+            let own = parse_node_id(&el)
+                .and_then(|id| self.tree.spec(id))
+                .is_some_and(|s| s.focusable && !s.disabled && !natively_focusable(s.tag));
+            if own {
+                let _ = el.set_attribute("tabindex", "0");
+            } else {
+                let _ = el.remove_attribute("tabindex");
+            }
+        }
+        self.placeholder_focus = kept;
     }
 
     /// Moves focus off `document.body` after the lazy activation button was removed while it had
@@ -1170,7 +1208,7 @@ impl WebDomBridge {
         }
         let target = first_focusable_within(&self.container).or_else(|| {
             let root = self.elements.get(&self.tree.root_id()?)?.clone();
-            let _ = root.set_attribute("tabindex", "-1");
+            self.make_placeholder_focusable(&root);
             Some(root)
         });
         let Some(target) = target else {
@@ -1218,8 +1256,13 @@ impl WebDomBridge {
             if let Some(id) = parse_node_id(&target) {
                 push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
             }
+        } else if active.as_ref().is_some_and(|a| {
+            !a.tag_name().eq_ignore_ascii_case("BODY") && !modal_el.contains(Some(a.as_ref()))
+        }) {
+            // The user moved focus out of the still-empty dialog; stop pulling it back.
+            self.modal_focus_pending = false;
         } else {
-            let _ = modal_el.set_attribute("tabindex", "-1");
+            self.make_placeholder_focusable(&modal_el);
             self.focus_element(&modal_el);
         }
     }
@@ -1342,7 +1385,7 @@ impl WebDomBridge {
     ///
     /// Returns the element that should take focus when `current` sits at the edge of the
     /// dialog. `None` leaves the browser's native Tab movement alone.
-    fn modal_tab_target(&self, current: &Element, backwards: bool) -> Option<Element> {
+    fn modal_tab_target(&mut self, current: &Element, backwards: bool) -> Option<Element> {
         let modal = self.find_top_modal_element()?;
         let focusables: Vec<Element> = match modal.query_selector_all(FOCUSABLE_SELECTOR) {
             Ok(list) => (0..list.length())
@@ -1352,7 +1395,7 @@ impl WebDomBridge {
         };
         let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
             // Nothing inside the dialog can take focus; keep it on the dialog itself.
-            let _ = modal.set_attribute("tabindex", "-1");
+            self.make_placeholder_focusable(&modal);
             return Some(modal);
         };
         let index = focusables.iter().position(|el| el == current);
