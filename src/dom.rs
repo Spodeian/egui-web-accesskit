@@ -1257,7 +1257,11 @@ impl WebDomBridge {
                 push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
             }
         } else if active.as_ref().is_some_and(|a| {
-            !a.tag_name().eq_ignore_ascii_case("BODY") && !modal_el.contains(Some(a.as_ref()))
+            // The opener sits in the `inert` background, and the browser only moves focus off
+            // it to `document.body` later; focus there was not chosen by the user.
+            !a.tag_name().eq_ignore_ascii_case("BODY")
+                && !modal_el.contains(Some(a.as_ref()))
+                && a.closest("[inert]").ok().flatten().is_none()
         }) {
             // The user moved focus out of the still-empty dialog; stop pulling it back.
             self.modal_focus_pending = false;
