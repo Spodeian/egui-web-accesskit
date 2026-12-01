@@ -423,9 +423,11 @@ pub(crate) struct WebDomBridge {
     syncing_focus: Rc<Cell<bool>>,
     syncing_selection: Rc<Cell<bool>>,
     dom_owned_selection: Rc<RefCell<HashSet<NodeId>>>,
-    /// Text fields that just took DOM focus. Their DOM selection wins over egui's focus-gain
-    /// cursor for one update only, so a later egui-driven selection change is not overridden.
-    focus_owned_selection: HashSet<NodeId>,
+    /// Text fields that just took DOM focus, with the updates left before the flag expires.
+    /// Their DOM selection wins over egui's focus-gain cursor reset, which lands one or two
+    /// updates later depending on the egui version; the expiry stops a stale flag from
+    /// overriding a later egui-driven selection change.
+    focus_owned_selection: HashMap<NodeId, u8>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
     password_prev: HashMap<NodeId, String>,
     pending_reconcile: HashSet<NodeId>,
@@ -552,7 +554,7 @@ impl WebDomBridge {
             syncing_focus: Rc::new(Cell::new(false)),
             syncing_selection: Rc::new(Cell::new(false)),
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
-            focus_owned_selection: HashSet::new(),
+            focus_owned_selection: HashMap::new(),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
             password_prev: HashMap::new(),
             pending_reconcile: HashSet::new(),
@@ -667,7 +669,9 @@ impl WebDomBridge {
                     {
                         // egui moves its cursor to the end when it gains focus; keep the
                         // selection the user or browser made in the DOM instead.
-                        bridge.focus_owned_selection.insert(node_id);
+                        bridge
+                            .focus_owned_selection
+                            .insert(node_id, FOCUS_SELECTION_UPDATES);
                     }
                     spec.focusable && !spec.disabled && Some(node_id) != bridge.tree.root_id()
                 })
@@ -1146,7 +1150,10 @@ impl WebDomBridge {
         if scale_changed {
             self.reapply_all_bounds(scale);
         }
-        self.focus_owned_selection.clear();
+        self.focus_owned_selection.retain(|_, left| {
+            *left -= 1;
+            *left > 0
+        });
         self.dom_action_in_flight = false;
     }
 
@@ -1566,7 +1573,7 @@ impl WebDomBridge {
         let dom_owned = if !skip_text_sync {
             // `|` (not `||`): both flags are consumed.
             self.dom_owned_selection.borrow_mut().remove(&id)
-                | self.focus_owned_selection.remove(&id)
+                | self.focus_owned_selection.remove(&id).is_some()
         } else {
             false
         };
@@ -1767,6 +1774,10 @@ impl WebDomBridge {
         }
     }
 }
+
+/// Updates a DOM-focused text field keeps its DOM selection against egui's focus-gain reset.
+/// egui 0.37 / 0.35 reset the cursor in the first update after focus, egui 0.36 in the second.
+const FOCUS_SELECTION_UPDATES: u8 = 3;
 
 /// Selector for keyboard-focusable mirrored controls, used for dialog focus entry and trapping.
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([aria-disabled='true']), \
