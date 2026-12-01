@@ -423,6 +423,9 @@ pub(crate) struct WebDomBridge {
     syncing_focus: Rc<Cell<bool>>,
     syncing_selection: Rc<Cell<bool>>,
     dom_owned_selection: Rc<RefCell<HashSet<NodeId>>>,
+    /// Text fields that just took DOM focus. Their DOM selection wins over egui's focus-gain
+    /// cursor for one update only, so a later egui-driven selection change is not overridden.
+    focus_owned_selection: HashSet<NodeId>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
     password_prev: HashMap<NodeId, String>,
     pending_reconcile: HashSet<NodeId>,
@@ -549,6 +552,7 @@ impl WebDomBridge {
             syncing_focus: Rc::new(Cell::new(false)),
             syncing_selection: Rc::new(Cell::new(false)),
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
+            focus_owned_selection: HashSet::new(),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
             password_prev: HashMap::new(),
             pending_reconcile: HashSet::new(),
@@ -663,7 +667,7 @@ impl WebDomBridge {
                     {
                         // egui moves its cursor to the end when it gains focus; keep the
                         // selection the user or browser made in the DOM instead.
-                        bridge.dom_owned_selection.borrow_mut().insert(node_id);
+                        bridge.focus_owned_selection.insert(node_id);
                     }
                     spec.focusable && !spec.disabled && Some(node_id) != bridge.tree.root_id()
                 })
@@ -1142,6 +1146,7 @@ impl WebDomBridge {
         if scale_changed {
             self.reapply_all_bounds(scale);
         }
+        self.focus_owned_selection.clear();
         self.dom_action_in_flight = false;
     }
 
@@ -1559,7 +1564,9 @@ impl WebDomBridge {
         }
 
         let dom_owned = if !skip_text_sync {
+            // `|` (not `||`): both flags are consumed.
             self.dom_owned_selection.borrow_mut().remove(&id)
+                | self.focus_owned_selection.remove(&id)
         } else {
             false
         };
