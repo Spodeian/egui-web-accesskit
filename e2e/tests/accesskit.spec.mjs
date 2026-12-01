@@ -619,6 +619,52 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  test("a DOM text selection made on focus survives egui moving its cursor to the end", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const noteBox = overlay.getByRole("textbox", { name: "Note:" });
+    await expect(noteBox).toBeAttached({ timeout: 15000 });
+
+    // Move focus in from another mirrored control, select all, then let egui run. egui puts its
+    // cursor at the end on focus; the bridge must keep the DOM selection, not write that back.
+    const lost = await noteBox.evaluate(async (el) => {
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const slider = document.querySelector('[data-egui-accesskit="true"] input[type=range]');
+      let lost = 0;
+      for (let trial = 0; trial < 8; trial++) {
+        slider.focus();
+        for (let i = 0; i < 3; i++) await frame();
+        el.focus();
+        el.setSelectionRange(0, el.value.length);
+        for (let i = 0; i < 6; i++) await frame();
+        if (el.selectionStart !== 0 || el.selectionEnd !== el.value.length) lost++;
+      }
+      return lost;
+    });
+    expect(lost).toBe(0);
+  });
+
+  test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.goto("/?window=1");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const windowBtn = overlay.getByRole("button", { name: "Window action" });
+    await expect(windowBtn).toBeAttached({ timeout: 15000 });
+
+    // The window mirrors as a positioned region with bounds. If its offset were applied twice,
+    // the mirrored button would sit away from egui's button and this click would miss it.
+    await clickWithMouse(page, windowBtn);
+    await expect(overlay.getByText("Window clicked 1 times")).toBeAttached();
+    expect(errors).toEqual([]);
+  });
+
   test("the mirror tracks canvas geometry after a viewport resize", async ({ page }) => {
     const errors = [];
     page.on("pageerror", (err) => errors.push(err.message));
