@@ -1064,6 +1064,40 @@ test.describe("egui-web-accesskit E2E", () => {
         const root = document.querySelector('[data-egui-accesskit="true"]');
         return [...root.children].filter((c) => c.hasAttribute("data-accesskit-id")).map(walk);
       });
+    // Structural rules any mirror state must satisfy, checked after every step.
+    const invariantProblems = (page) =>
+      page.evaluate(() => {
+        const root = document.querySelector('[data-egui-accesskit="true"]');
+        const problems = [];
+        const seen = new Set();
+        for (const el of root.querySelectorAll("[data-accesskit-id]")) {
+          if (seen.has(el.id)) problems.push(`duplicate id ${el.id}`);
+          seen.add(el.id);
+          const leaf = el.parentElement?.closest("button, input, textarea, a");
+          if (leaf && root.contains(leaf)) problems.push(`${el.id} is nested in leaf ${leaf.id}`);
+          for (const ref of [
+            "aria-controls",
+            "aria-describedby",
+            "aria-errormessage",
+            "aria-activedescendant",
+          ]) {
+            for (const id of (el.getAttribute(ref) ?? "").split(" ").filter(Boolean)) {
+              if (!document.getElementById(id)) problems.push(`${el.id} ${ref} -> missing ${id}`);
+            }
+          }
+          const toggles = ["aria-pressed", "aria-checked", "aria-selected"].filter((a) =>
+            el.hasAttribute(a)
+          );
+          if (toggles.length > 1) problems.push(`${el.id} has ${toggles.join(" and ")}`);
+          const ownText = [...el.childNodes].some(
+            (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim()
+          );
+          if (ownText && el.querySelector("[data-accesskit-id]")) {
+            problems.push(`${el.id} mixes its own text with mirrored children`);
+          }
+        }
+        return problems;
+      });
     const showStep = async (page, step) => {
       const overlay = page.locator('[data-egui-accesskit="true"]');
       await expect(overlay.getByText(`Fuzz step ${step}`, { exact: true })).toBeAttached({
@@ -1089,6 +1123,7 @@ test.describe("egui-web-accesskit E2E", () => {
           location.hash = `step=${s}`;
         }, step);
         await showStep(incremental, step);
+        expect(await invariantProblems(incremental), `step ${step}`).toEqual([]);
       }
       const fresh = await browser.newPage();
       await fresh.goto(`/?fuzz=1&step=${checkpoint}`);
