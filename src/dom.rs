@@ -8,8 +8,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, Document, Element, Event, FocusOptions, HtmlCanvasElement,
-    HtmlElement, HtmlInputElement, HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver,
-    ShadowRoot, Window,
+    HtmlElement, HtmlInputElement, HtmlTextAreaElement, InputEvent, IntersectionObserver,
+    IntersectionObserverEntry, IntersectionObserverInit, KeyboardEvent, ResizeObserver, ShadowRoot,
+    Window,
 };
 
 use crate::attrs::{
@@ -440,6 +441,30 @@ impl Drop for ActiveResizeObserver {
     }
 }
 
+/// Notices the canvas moving without resizing (a host margin or sibling change), which fires no
+/// resize, scroll or ResizeObserver event. The observer's root margin shrinks the viewport to
+/// the canvas's own rectangle, so any move changes the intersection ratio. It is re-armed after
+/// every viewport sync.
+struct MoveObserver {
+    state: Rc<MoveState>,
+    closure: Closure<dyn FnMut(js_sys::Array, IntersectionObserver)>,
+}
+
+struct MoveState {
+    current: RefCell<Option<IntersectionObserver>>,
+    /// The ratio the canvas had when the observer was armed (below 1 when an ancestor clips it).
+    threshold: Cell<f64>,
+    first: Cell<bool>,
+}
+
+impl Drop for MoveObserver {
+    fn drop(&mut self) {
+        if let Some(observer) = self.state.current.borrow_mut().take() {
+            observer.disconnect();
+        }
+    }
+}
+
 pub(crate) struct WebDomBridge {
     bridge_id: u64,
     window: Window,
@@ -454,6 +479,7 @@ pub(crate) struct WebDomBridge {
     hoisted_children: HashMap<NodeId, Vec<NodeId>>,
     viewport_listeners: Vec<AttachedListener>,
     resize_observer: Option<ActiveResizeObserver>,
+    move_observer: Option<MoveObserver>,
     modal_nodes: HashSet<NodeId>,
     modal_dirty: bool,
     /// Focus decisions for keyboard-opened dialogs and lazy activation.
@@ -593,6 +619,7 @@ impl WebDomBridge {
             hoisted_children: HashMap::new(),
             viewport_listeners: Vec::new(),
             resize_observer: None,
+            move_observer: None,
             modal_nodes: HashSet::new(),
             modal_dirty: false,
             focus_machine: FocusMachine::default(),
@@ -649,6 +676,7 @@ impl WebDomBridge {
     fn install_viewport_listeners(&mut self, id: u64) {
         self.viewport_listeners.clear();
         self.resize_observer = None;
+        self.move_observer = None;
 
         // Viewport listeners mark the viewport dirty without borrowing the bridge, then try to
         // realign right away; if the bridge is busy, the next update realigns instead.
@@ -696,6 +724,48 @@ impl WebDomBridge {
                     _closure: closure,
                 });
             }
+
+            let state = Rc::new(MoveState {
+                current: RefCell::new(None),
+                threshold: Cell::new(1.0),
+                first: Cell::new(true),
+            });
+            let callback_state = Rc::clone(&state);
+            let dirty = Rc::clone(&self.viewport_dirty);
+            let closure = Closure::wrap(Box::new(
+                move |entries: js_sys::Array, observer: IntersectionObserver| {
+                    let state = &callback_state;
+                    // A disconnected observer can still deliver a queued callback.
+                    let current = state
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| js_sys::Object::is(c, &observer));
+                    let entry = entries
+                        .get(entries.length().saturating_sub(1))
+                        .dyn_into::<IntersectionObserverEntry>();
+                    let (true, Ok(entry)) = (current, entry) else {
+                        return;
+                    };
+                    let ratio = entry.intersection_ratio();
+                    let first = state.first.replace(false);
+                    if (ratio - state.threshold.get()).abs() < 1e-6 {
+                        return;
+                    }
+                    if first {
+                        // Armed while partly clipped: re-arm at the ratio it really has. A
+                        // hidden canvas is left to the scroll and resize listeners.
+                        if ratio <= 0.0 {
+                            return;
+                        }
+                        state.threshold.set(ratio);
+                    }
+                    dirty.set(true);
+                    try_with_bridge_mut(id, Self::realign_viewport);
+                },
+            )
+                as Box<dyn FnMut(js_sys::Array, IntersectionObserver)>);
+            self.move_observer = Some(MoveObserver { state, closure });
         }
 
         // The container listeners below never borrow the bridge: they read what they need from
@@ -1248,6 +1318,7 @@ impl WebDomBridge {
         }
         *self.repaint_wakeup.borrow_mut() = None;
         self.resize_observer = None;
+        self.move_observer = None;
         self.viewport_listeners.clear();
         self.clear_modal_inert();
         self.modal_nodes.clear();
@@ -1397,6 +1468,7 @@ impl WebDomBridge {
 
         let next_scale = if let Some(canvas) = &self.canvas {
             let rect = canvas.get_bounding_client_rect();
+            self.arm_move_observer(canvas, &rect);
             let client_left = f64::from(canvas.client_left());
             let client_top = f64::from(canvas.client_top());
             let client_w = f64::from(canvas.client_width());
@@ -1484,6 +1556,44 @@ impl WebDomBridge {
                 "transform",
                 &format!("scale({}, {})", next_scale.0, next_scale.1),
             );
+        }
+    }
+
+    fn arm_move_observer(&self, canvas: &Element, rect: &web_sys::DomRect) {
+        let Some(mo) = &self.move_observer else {
+            return;
+        };
+        if let Some(old) = mo.state.current.borrow_mut().take() {
+            old.disconnect();
+        }
+        let Some(root) = self.document.document_element() else {
+            return;
+        };
+        if !(rect.width() > 0.0 && rect.height() > 0.0) {
+            return;
+        }
+        let (vw, vh) = (
+            f64::from(root.client_width()),
+            f64::from(root.client_height()),
+        );
+        let margin = format!(
+            "{}px {}px {}px {}px",
+            -rect.top().floor(),
+            -(vw - rect.right()).floor(),
+            -(vh - rect.bottom()).floor(),
+            -rect.left().floor()
+        );
+        let init = IntersectionObserverInit::new();
+        init.set_root_margin(&margin);
+        init.set_threshold_f64(mo.state.threshold.get().clamp(f64::MIN_POSITIVE, 1.0));
+        // The document's own viewport, so the margin also applies inside an iframe.
+        let _ = js_sys::Reflect::set(&init, &"root".into(), &self.document);
+        if let Ok(observer) =
+            IntersectionObserver::new_with_options(mo.closure.as_ref().unchecked_ref(), &init)
+        {
+            mo.state.first.set(true);
+            observer.observe(canvas);
+            *mo.state.current.borrow_mut() = Some(observer);
         }
     }
 
