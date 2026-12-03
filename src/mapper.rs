@@ -513,7 +513,11 @@ impl TreeBridge {
         if let Some(tree) = self.tree.as_mut() {
             let mut collector = DeltaCollector::new(&mut self.specs);
             tree.update_and_process_changes(update, &mut collector);
-            collector.delta
+            let (mut delta, structure_changed) = (collector.delta, collector.structure_changed);
+            if structure_changed {
+                refresh_context_dependent(tree, &mut self.specs, &mut delta);
+            }
+            delta
         } else {
             let tree = Tree::new(update, true);
             let delta = collect_initial_delta(&tree, &mut self.specs);
@@ -652,6 +656,8 @@ fn collect_initial_delta(tree: &Tree, specs: &mut HashMap<NodeId, DomNodeSpec>) 
 struct DeltaCollector<'a> {
     specs: &'a mut HashMap<NodeId, DomNodeSpec>,
     delta: TreeDelta,
+    /// A node was added, removed, or changed role or children in this update.
+    structure_changed: bool,
 }
 
 impl<'a> DeltaCollector<'a> {
@@ -659,12 +665,73 @@ impl<'a> DeltaCollector<'a> {
         Self {
             specs,
             delta: TreeDelta::default(),
+            structure_changed: false,
         }
+    }
+}
+
+/// Roles whose mapping in [`map_node`] reads their ancestors or descendants, so a structural
+/// change elsewhere can change their spec without their own node changing.
+fn is_context_dependent(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::ListBox
+            | Role::ListBoxOption
+            | Role::Tab
+            | Role::TabList
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+            | Role::MenuItemRadio
+            | Role::MenuListOption
+            | Role::Menu
+            | Role::MenuBar
+            | Role::MenuListPopup
+            | Role::Table
+            | Role::Grid
+            | Role::TreeGrid
+            | Role::RowGroup
+            | Role::Row
+            | Role::Cell
+            | Role::GridCell
+            | Role::ColumnHeader
+            | Role::RowHeader
+            | Role::Tree
+            | Role::TreeItem
+    )
+}
+
+/// Re-maps every context-dependent node after a structural change, so its spec matches what
+/// a fresh build of the same tree would produce.
+fn refresh_context_dependent(
+    tree: &Tree,
+    specs: &mut HashMap<NodeId, DomNodeSpec>,
+    delta: &mut TreeDelta,
+) {
+    let mut stack = vec![tree.state().root()];
+    while let Some(node) = stack.pop() {
+        if should_skip_node(&node) {
+            continue;
+        }
+        if is_context_dependent(node.role()) {
+            let spec = map_node(&node);
+            if specs.get(&spec.id) != Some(&spec) {
+                let tag_changed = specs.get(&spec.id).is_some_and(|old| old.tag != spec.tag);
+                let children = collect_dom_children(&node);
+                if tag_changed && !children.is_empty() {
+                    delta.children_ops.push((spec.id, children));
+                }
+                let old = specs.insert(spec.id, spec.clone());
+                delta.upserts.push((old, spec));
+            }
+        }
+        stack.extend(node.children());
     }
 }
 
 impl TreeChangeHandler for DeltaCollector<'_> {
     fn node_added(&mut self, node: &Node<'_>) {
+        self.structure_changed = true;
         if should_skip_node(node) {
             return;
         }
@@ -678,6 +745,11 @@ impl TreeChangeHandler for DeltaCollector<'_> {
     }
 
     fn node_updated(&mut self, old_node: &Node<'_>, new_node: &Node<'_>) {
+        if old_node.role() != new_node.role()
+            || old_node.data().children() != new_node.data().children()
+        {
+            self.structure_changed = true;
+        }
         let (was_skipped, is_skipped) = (should_skip_node(old_node), should_skip_node(new_node));
         if was_skipped != is_skipped {
             // A role change to or from `TextRun` adds or drops the node's element without its
@@ -727,6 +799,7 @@ impl TreeChangeHandler for DeltaCollector<'_> {
     }
 
     fn node_removed(&mut self, node: &Node<'_>) {
+        self.structure_changed = true;
         if should_skip_node(node) {
             return;
         }
@@ -874,7 +947,7 @@ mod tests {
     /// removed, moved and changing role) and checks it matches the tree after every update.
     #[test]
     fn dom_ops_keep_a_model_dom_in_sync_with_random_tree_updates() {
-        const ROLES: [Role; 9] = [
+        const ROLES: [Role; 18] = [
             Role::Group,
             Role::Label,
             Role::Button,
@@ -884,6 +957,15 @@ mod tests {
             Role::Window,
             Role::Heading,
             Role::TextRun,
+            Role::Tab,
+            Role::TabList,
+            Role::Menu,
+            Role::MenuItem,
+            Role::Grid,
+            Role::Row,
+            Role::Cell,
+            Role::Tree,
+            Role::TreeItem,
         ];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = |bound: usize| {
@@ -946,12 +1028,16 @@ mod tests {
                     nodes.push((id, node));
                 }
 
-                let ops = bridge.apply_update(TreeUpdate {
+                let update = TreeUpdate {
                     nodes,
                     tree: Some(AccessKitTreeInfo::new(root_id)),
                     tree_id: TreeId::ROOT,
                     focus: root_id,
-                });
+                };
+                // Differential oracle: incremental specs must equal a from-scratch build.
+                let mut fresh = TreeBridge::new();
+                fresh.apply_update(update.clone());
+                let ops = bridge.apply_update(update);
                 for op in ops {
                     match op {
                         DomOp::Upsert(spec) => {
@@ -994,8 +1080,40 @@ mod tests {
                     spec_ids, expected_ids,
                     "stale specs at run {_run} step {step}"
                 );
+                for (id, spec) in &fresh.specs {
+                    assert_eq!(
+                        bridge.specs.get(id),
+                        Some(spec),
+                        "incremental spec differs from a fresh build at run {_run} step {step}"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn context_dependent_roles_follow_a_parent_role_change() {
+        let (root_id, group_id, tab_id) = (NodeId(1), NodeId(2), NodeId(3));
+        let update = |group_role: Role| {
+            let mut root = AccessKitNode::new(Role::Window);
+            root.set_children(vec![group_id]);
+            let mut group = AccessKitNode::new(group_role);
+            group.set_children(vec![tab_id]);
+            let mut tab = AccessKitNode::new(Role::Tab);
+            tab.set_label("Tab A");
+            TreeUpdate {
+                nodes: vec![(root_id, root), (group_id, group), (tab_id, tab)],
+                tree: Some(AccessKitTreeInfo::new(root_id)),
+                tree_id: TreeId::ROOT,
+                focus: root_id,
+            }
+        };
+        let mut bridge = TreeBridge::new();
+        bridge.apply_update(update(Role::Group));
+        assert_eq!(bridge.specs[&tab_id].aria_role, None);
+        // Only the parent changes, but the tab's role depends on having a TabList ancestor.
+        let ops = bridge.apply_update(update(Role::TabList));
+        assert_eq!(find_upsert(&ops, |s| s.id == tab_id).aria_role, Some("tab"));
     }
 
     fn find_upsert(ops: &[DomOp], pred: impl Fn(&DomNodeSpec) -> bool) -> &DomNodeSpec {
