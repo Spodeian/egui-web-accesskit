@@ -457,6 +457,54 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  test("keyboard edits inside a masked password reach egui at the caret", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const pwBox = overlay.getByLabel("Password:");
+    await expect(pwBox).toBeAttached({ timeout: 15000 });
+
+    // The demo shows a position-sensitive checksum, so a wrong edit position is visible
+    // without revealing the password.
+    const checksum = (s) => [...s].reduce((sum, ch, i) => sum + (i + 1) * ch.codePointAt(0), 0);
+    const expectSecret = async (secret) => {
+      await expect(overlay.getByText(`Secret checksum: ${checksum(secret)}`)).toBeAttached();
+      await expect(pwBox).toHaveValue("*".repeat([...secret].length));
+    };
+    const select = (start, end = start) =>
+      pwBox.evaluate(
+        (el, [s, e]) => {
+          el.focus();
+          el.setSelectionRange(s, e);
+        },
+        [start, end]
+      );
+
+    await expectSecret("s3cr3t");
+    // `*` typed after the first character, inside a run of `*` masks.
+    await select(1);
+    await page.keyboard.type("*");
+    await expectSecret("s*3cr3t");
+    // An emoji at the end, then replaced by another emoji through a selection.
+    await select(7);
+    await page.keyboard.type("\u{1F600}");
+    await expectSecret("s*3cr3t\u{1F600}");
+    await select(7, 8);
+    await page.keyboard.type("\u{1F601}");
+    await expectSecret("s*3cr3t\u{1F601}");
+    // Backspace in the middle removes the `*` typed earlier.
+    await select(2);
+    await page.keyboard.press("Backspace");
+    await expectSecret("s3cr3t\u{1F601}");
+
+    expect(errors).toEqual([]);
+  });
+
   test("password field exposes one mask glyph per character and never plaintext", async ({
     page,
     browserName,
