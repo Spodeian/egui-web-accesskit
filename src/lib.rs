@@ -42,6 +42,7 @@
 pub mod mapper;
 
 mod attrs;
+mod focus;
 
 #[cfg(target_arch = "wasm32")]
 mod dom;
