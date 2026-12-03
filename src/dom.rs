@@ -16,6 +16,7 @@ use crate::attrs::{
     attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper, natively_focusable,
     text_content,
 };
+use crate::focus::{FocusAction, FocusAt, FocusEnv, FocusMachine};
 use crate::mapper::{
     DomNodeSpec, DomTag, TreeBridge, TreeDelta, click_action, decrement_action, focus_action,
     increment_action, replace_selected_text_action, scroll_action, scroll_into_view_action,
@@ -435,13 +436,8 @@ pub(crate) struct WebDomBridge {
     resize_observer: Option<ActiveResizeObserver>,
     modal_nodes: HashSet<NodeId>,
     modal_dirty: bool,
-    /// Node that held DOM focus when a keyboard-driven modal opened; focus returns here on close.
-    modal_return_focus: Option<NodeId>,
-    /// Set while focus should move into a newly opened modal once one of its controls is mirrored.
-    modal_focus_pending: bool,
-    /// Set when the lazy activation button held focus and was removed, so focus must be
-    /// restored to the first mirrored control once the tree arrives.
-    activation_focus_pending: bool,
+    /// Focus decisions for keyboard-opened dialogs and lazy activation.
+    focus_machine: FocusMachine,
     inert_elements: Vec<Element>,
     queue: ActionQueue,
     repaint_wakeup: RepaintWakeup,
@@ -572,9 +568,7 @@ impl WebDomBridge {
             resize_observer: None,
             modal_nodes: HashSet::new(),
             modal_dirty: false,
-            modal_return_focus: None,
-            modal_focus_pending: false,
-            activation_focus_pending: false,
+            focus_machine: FocusMachine::default(),
             inert_elements: Vec::new(),
             queue,
             repaint_wakeup: Rc::new(RefCell::new(Some(wakeup))),
@@ -607,7 +601,7 @@ impl WebDomBridge {
             if active_element_for(self.container.as_ref(), &self.document)
                 .is_some_and(|active| active == btn)
             {
-                self.activation_focus_pending = true;
+                self.focus_machine.activation_button_removed();
             }
             btn.remove();
         }
@@ -1149,9 +1143,7 @@ impl WebDomBridge {
             .filter(|active| self.container.contains(Some(active.as_ref())))
             .and_then(|el| parse_node_id(&el));
         let had_modal = !self.modal_nodes.is_empty();
-        if self.activation_focus_pending {
-            self.settle_activation_focus();
-        }
+        self.run_focus(|machine, env| machine.before_update(env));
 
         let (scale, scale_changed) = self.sync_viewport();
         let TreeDelta {
@@ -1206,14 +1198,11 @@ impl WebDomBridge {
         // `document.body`. Keyboard users must therefore be moved into the dialog, and back out
         // to the opener when it closes (WAI-ARIA dialog pattern).
         let has_modal = !self.modal_nodes.is_empty();
-        if !had_modal && has_modal {
-            self.begin_modal_focus(prev_focused_id);
-        } else if had_modal && !has_modal {
-            self.modal_focus_pending = false;
-            self.restore_focus_after_modal();
-        }
-        self.settle_modal_focus();
-        if !self.modal_focus_pending && !self.activation_focus_pending {
+        let dom_action = self.dom_action_in_flight;
+        self.run_focus(|machine, env| {
+            machine.after_update(env, had_modal, has_modal, prev_focused_id, dom_action)
+        });
+        if self.focus_machine.idle() {
             self.release_placeholder_focus();
         }
 
@@ -1225,6 +1214,53 @@ impl WebDomBridge {
             *left > 0
         });
         self.dom_action_in_flight = false;
+    }
+
+    /// Runs a focus decision against the live page and carries out the move it returns.
+    fn run_focus(
+        &mut self,
+        decide: impl FnOnce(&mut FocusMachine, &DomFocusEnv<'_>) -> Option<FocusAction>,
+    ) {
+        let mut machine = std::mem::take(&mut self.focus_machine);
+        let action = decide(&mut machine, &DomFocusEnv { bridge: self });
+        self.focus_machine = machine;
+        let Some(action) = action else {
+            return;
+        };
+        let (target, announce) = match action {
+            FocusAction::OverlayControl => (first_focusable_within(&self.container), true),
+            FocusAction::RootPlaceholder => {
+                let root = self
+                    .tree
+                    .root_id()
+                    .and_then(|id| self.elements.get(&id).cloned());
+                if let Some(root) = &root {
+                    self.make_placeholder_focusable(root);
+                }
+                (root, true)
+            }
+            FocusAction::DialogControl => (
+                self.find_top_modal_element()
+                    .and_then(|dialog| first_focusable_within(&dialog)),
+                true,
+            ),
+            FocusAction::DialogPlaceholder => {
+                let dialog = self.find_top_modal_element();
+                if let Some(dialog) = &dialog {
+                    self.make_placeholder_focusable(dialog);
+                }
+                (dialog, false)
+            }
+            FocusAction::Opener(id) => (self.elements.get(&id).cloned(), true),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.focus_element(&target);
+        // Tell egui, which does not see focus the bridge moves itself.
+        if announce && let Some(id) = parse_node_id(&target) {
+            push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
+        }
     }
 
     /// Lets a normally unfocusable dialog or root element hold focus until a real control can.
@@ -1259,107 +1295,6 @@ impl WebDomBridge {
         self.placeholder_focus = kept;
     }
 
-    /// Moves focus off `document.body` after the lazy activation button was removed while it had
-    /// focus: to the first mirrored control, or the root region when there is none yet.
-    fn settle_activation_focus(&mut self) {
-        let active = active_element_for(self.container.as_ref(), &self.document);
-        if active
-            .as_ref()
-            .is_some_and(|el| self.container.contains(Some(el.as_ref())))
-        {
-            self.activation_focus_pending = false;
-            return;
-        }
-        let target = first_focusable_within(&self.container).or_else(|| {
-            let root = self.elements.get(&self.tree.root_id()?)?.clone();
-            self.make_placeholder_focusable(&root);
-            Some(root)
-        });
-        let Some(target) = target else {
-            return;
-        };
-        self.activation_focus_pending = false;
-        self.focus_element(&target);
-        if let Some(id) = parse_node_id(&target) {
-            push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
-        }
-    }
-
-    /// Records that a modal opened from a DOM-driven action (keyboard or a focused control), so
-    /// focus should move into it. Pointer-opened modals leave focus on the `<canvas>`.
-    fn begin_modal_focus(&mut self, opener: Option<NodeId>) {
-        if opener.is_none() && !self.dom_action_in_flight {
-            return;
-        }
-        self.modal_return_focus = opener;
-        self.modal_focus_pending = true;
-    }
-
-    /// Completes a pending modal focus move. A dialog's controls can be mirrored in a later
-    /// update than the dialog itself, so until one of them takes focus the dialog element is
-    /// focused as a placeholder and the move is retried on each update.
-    fn settle_modal_focus(&mut self) {
-        if !self.modal_focus_pending {
-            return;
-        }
-        let Some(modal_el) = self.find_top_modal_element() else {
-            self.modal_focus_pending = false;
-            return;
-        };
-        let active = active_element_for(self.container.as_ref(), &self.document);
-        if active
-            .as_ref()
-            .is_some_and(|a| *a != modal_el && modal_el.contains(Some(a.as_ref())))
-        {
-            self.modal_focus_pending = false;
-            return;
-        }
-        if let Some(target) = first_focusable_within(&modal_el) {
-            self.modal_focus_pending = false;
-            self.focus_element(&target);
-            if let Some(id) = parse_node_id(&target) {
-                push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
-            }
-        } else if active.as_ref().is_some_and(|a| {
-            // The opener sits in the `inert` background, and the browser only moves focus off
-            // it to `document.body` later; focus there was not chosen by the user.
-            !a.tag_name().eq_ignore_ascii_case("BODY")
-                && !modal_el.contains(Some(a.as_ref()))
-                && a.closest("[inert]").ok().flatten().is_none()
-        }) {
-            // The user moved focus out of the still-empty dialog; stop pulling it back.
-            self.modal_focus_pending = false;
-        } else {
-            self.make_placeholder_focusable(&modal_el);
-            self.focus_element(&modal_el);
-        }
-    }
-
-    /// Returns focus to the control that opened a modal once the modal is gone, but only when
-    /// focus fell back to `document.body`, so focus the user moved elsewhere is never stolen.
-    fn restore_focus_after_modal(&mut self) {
-        let Some(prev) = self.modal_return_focus.take() else {
-            return;
-        };
-        let fell_to_body = active_element_for(self.container.as_ref(), &self.document)
-            .is_none_or(|el| el.tag_name().eq_ignore_ascii_case("BODY"));
-        if !fell_to_body {
-            return;
-        }
-        let Some(el) = self.elements.get(&prev).cloned() else {
-            return;
-        };
-        if !self
-            .tree
-            .spec(prev)
-            .is_some_and(|s| s.focusable && !s.disabled)
-        {
-            return;
-        }
-        self.focus_element(&el);
-        push_action(&self.queue, &self.repaint_wakeup, focus_action(prev));
-    }
-
     pub(crate) fn realign_viewport(&mut self) {
         self.viewport_dirty = true;
         let (scale, scale_changed) = self.sync_viewport();
@@ -1379,7 +1314,7 @@ impl WebDomBridge {
         self.clear_modal_inert();
         self.modal_nodes.clear();
         self.modal_dirty = false;
-        self.modal_return_focus = None;
+        self.focus_machine = FocusMachine::default();
         self.dom_owned_selection.borrow_mut().clear();
         self.composing_nodes.borrow_mut().clear();
         self.password_prev.clear();
@@ -1826,9 +1761,7 @@ impl WebDomBridge {
         if self.deferred_focus_target == Some(id) {
             self.deferred_focus_target = None;
         }
-        if self.modal_return_focus == Some(id) {
-            self.modal_return_focus = None;
-        }
+        self.focus_machine.forget(id);
         if let Some(old_hoisted) = self.hoisted_children.remove(&id) {
             let container_node: &web_sys::Node = self.container.as_ref();
             for child_id in old_hoisted {
@@ -1904,6 +1837,67 @@ impl WebDomBridge {
 /// Updates a DOM-focused text field keeps its DOM selection against egui's focus-gain reset.
 /// egui 0.37 / 0.35 reset the cursor in the first update after focus, egui 0.36 in the second.
 const FOCUS_SELECTION_UPDATES: u8 = 3;
+
+/// [`FocusEnv`] backed by the live page.
+struct DomFocusEnv<'a> {
+    bridge: &'a WebDomBridge,
+}
+
+impl FocusEnv for DomFocusEnv<'_> {
+    fn focus_at(&self) -> FocusAt {
+        let bridge = self.bridge;
+        let Some(active) = active_element_for(bridge.container.as_ref(), &bridge.document)
+            .filter(|a| !a.tag_name().eq_ignore_ascii_case("BODY"))
+        else {
+            return FocusAt::Body;
+        };
+        if !bridge.container.contains(Some(active.as_ref())) {
+            return FocusAt::Outside;
+        }
+        if let Some(dialog) = bridge.find_top_modal_element() {
+            if active == dialog {
+                return FocusAt::OnDialog;
+            }
+            if dialog.contains(Some(active.as_ref())) {
+                return FocusAt::InDialog;
+            }
+        }
+        FocusAt::Overlay {
+            inert: active.closest("[inert]").ok().flatten().is_some(),
+        }
+    }
+
+    fn has_dialog(&self) -> bool {
+        self.bridge.find_top_modal_element().is_some()
+    }
+
+    fn dialog_has_control(&self) -> bool {
+        self.bridge
+            .find_top_modal_element()
+            .and_then(|dialog| first_focusable_within(&dialog))
+            .is_some()
+    }
+
+    fn overlay_has_control(&self) -> bool {
+        first_focusable_within(&self.bridge.container).is_some()
+    }
+
+    fn has_root(&self) -> bool {
+        self.bridge
+            .tree
+            .root_id()
+            .is_some_and(|id| self.bridge.elements.contains_key(&id))
+    }
+
+    fn can_focus(&self, node: NodeId) -> bool {
+        self.bridge.elements.contains_key(&node)
+            && self
+                .bridge
+                .tree
+                .spec(node)
+                .is_some_and(|s| s.focusable && !s.disabled)
+    }
+}
 
 /// Selector for keyboard-focusable mirrored controls, used for dialog focus entry and trapping.
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([aria-disabled='true']), \
