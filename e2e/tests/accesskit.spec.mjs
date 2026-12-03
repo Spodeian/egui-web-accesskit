@@ -1203,7 +1203,8 @@ test.describe("egui-web-accesskit E2E", () => {
       timeout: 15000,
     });
 
-    let seed = 0x2468ace1;
+    // FUZZ_SEED varies the key sequence for an independent run.
+    let seed = Number(process.env.FUZZ_SEED ?? 0x2468ace1) >>> 0;
     const next = (bound) => {
       seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
       return seed % bound;
