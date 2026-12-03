@@ -1653,7 +1653,9 @@ impl WebDomBridge {
                 if let Some(parent) = old_el.parent_node() {
                     let _ = parent.replace_child(&new_el, &old_el);
                 }
-                while let Some(child) = old_el.first_child() {
+                // Move only mirrored child elements: the old element's text belongs to its old
+                // tag, and a non-text tag would never overwrite it.
+                while let Some(child) = old_el.first_element_child() {
                     let _ = new_el.append_child(&child);
                 }
             }

@@ -67,6 +67,8 @@ struct DemoApp {
     /// positioned region.
     show_window: bool,
     window_clicks: u32,
+    /// Renders a deterministic random UI for a step number instead of the demo (`?fuzz=1`).
+    fuzz: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -100,6 +102,7 @@ impl Default for DemoApp {
             section_level: 2,
             show_window: false,
             window_clicks: 0,
+            fuzz: false,
         }
     }
 }
@@ -116,6 +119,12 @@ impl eframe::App for DemoApp {
                 self.teardown_frames = Some(frames - 1);
                 ui.ctx().request_repaint();
             }
+        }
+        if self.fuzz {
+            egui::CentralPanel::default().show(ui, fuzz::show);
+            // The step comes from the URL hash, which egui does not see change.
+            ui.ctx().request_repaint();
+            return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
             let heading = ui.heading("egui-web-accesskit demo");
@@ -438,6 +447,7 @@ fn main() {
         let teardown_mode = search.contains("teardown=1");
         let mirror_on = !search.contains("bridge=off");
         let show_window = search.contains("window=1");
+        let fuzz = search.contains("fuzz=1");
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -475,6 +485,7 @@ fn main() {
                     let mut app = DemoApp {
                         mirror_on,
                         show_window,
+                        fuzz,
                         ..DemoApp::default()
                     };
                     if teardown_mode {
@@ -486,4 +497,153 @@ fn main() {
             .await
             .expect("failed to start eframe");
     });
+}
+
+/// `?fuzz=1`: a deterministic random UI for a step number, so the end-to-end suite can check
+/// that a page stepped through many UI changes mirrors the same DOM as one loaded straight at
+/// the last step. The step is read from `#step=N` (changed in place) or `?step=N` (fresh load).
+#[cfg(target_arch = "wasm32")]
+mod fuzz {
+    use eframe::egui::{self, accesskit::Role};
+
+    /// Widget slots; each one's parent, kind, role and visibility depend only on `(slot, step)`.
+    const SLOTS: u64 = 36;
+
+    const CONTAINER_ROLES: [Option<Role>; 9] = [
+        None,
+        Some(Role::Group),
+        Some(Role::ListBox),
+        Some(Role::TabList),
+        Some(Role::Menu),
+        Some(Role::Grid),
+        Some(Role::Row),
+        Some(Role::Tree),
+        Some(Role::List),
+    ];
+
+    const ITEM_ROLES: [Option<Role>; 7] = [
+        None,
+        Some(Role::Tab),
+        Some(Role::ListBoxOption),
+        Some(Role::MenuItem),
+        Some(Role::Cell),
+        Some(Role::TreeItem),
+        Some(Role::ListItem),
+    ];
+
+    /// SplitMix64-style mixing: a stable pseudo-random value for `(a, b)`.
+    fn mix(a: u64, b: u64) -> u64 {
+        let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn step() -> u64 {
+        let location = web_sys::window().map(|w| w.location());
+        let read = |s: String| {
+            s.split(['#', '?', '&'])
+                .find_map(|part| part.strip_prefix("step="))
+                .and_then(|v| v.parse().ok())
+        };
+        let hash = location.as_ref().and_then(|l| l.hash().ok());
+        let search = location.as_ref().and_then(|l| l.search().ok());
+        hash.and_then(read)
+            .or_else(|| search.and_then(read))
+            .unwrap_or(0)
+    }
+
+    pub fn show(ui: &mut egui::Ui) {
+        let step = step();
+        ui.label(format!("Fuzz step {step}"));
+        children(ui, None, step);
+    }
+
+    fn parent(slot: u64, step: u64) -> Option<u64> {
+        // Re-parent every few steps; a parent always has a lower slot, so there are no cycles.
+        (slot > 0 && !mix(slot, step / 7).is_multiple_of(3))
+            .then(|| mix(slot + 100, step / 7) % slot)
+    }
+
+    fn visible(slot: u64, step: u64) -> bool {
+        !mix(slot + 200, step / (2 + slot % 5)).is_multiple_of(4)
+    }
+
+    fn children(ui: &mut egui::Ui, of: Option<u64>, step: u64) {
+        for slot in 0..SLOTS {
+            if parent(slot, step) == of && visible(slot, step) {
+                widget(ui, slot, step);
+            }
+        }
+    }
+
+    fn widget(ui: &mut egui::Ui, slot: u64, step: u64) {
+        let kind = mix(slot + 300, step / 11) % 14;
+        let role_pick = mix(slot + 400, step / 5);
+        let flag = (step / 3 + slot).is_multiple_of(2);
+        let response = match kind {
+            0 => ui.label(format!("Label {slot}")),
+            1 => ui.button(format!("Button {slot}")),
+            2 => {
+                let mut checked = flag;
+                ui.checkbox(&mut checked, format!("Check {slot}"))
+            }
+            3 => ui.heading(format!("Heading {slot}")),
+            4 => ui.hyperlink_to(
+                format!("Link {slot}"),
+                format!("https://example.com/{slot}"),
+            ),
+            5 => ui.selectable_label(flag, format!("Select {slot}")),
+            6 => ui.radio(flag, format!("Radio {slot}")),
+            9 => {
+                let mut text = format!("text {}", step % 5);
+                ui.text_edit_singleline(&mut text)
+            }
+            10 => {
+                let mut secret = "*".repeat((step % 4) as usize);
+                ui.add(egui::TextEdit::singleline(&mut secret).password(true))
+            }
+            11 => {
+                let mut value = (step % 10) as f32;
+                ui.add(egui::Slider::new(&mut value, 0.0..=10.0).text(format!("Slider {slot}")))
+            }
+            12 => {
+                egui::CollapsingHeader::new(format!("Section {slot}"))
+                    .id_salt(("fuzz-section", slot))
+                    .default_open(true)
+                    .show(ui, |ui| children(ui, Some(slot), step));
+                return;
+            }
+            13 => {
+                let mut selected = (step % 3) as usize;
+                egui::ComboBox::from_id_salt(("fuzz-combo", slot)).show_index(
+                    ui,
+                    &mut selected,
+                    3,
+                    |i| ["A", "B", "C"][i],
+                )
+            }
+            _ => {
+                let role = CONTAINER_ROLES[(role_pick % 9) as usize];
+                let horizontal = kind == 8;
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("fuzz", slot)), |ui| {
+                    if let Some(role) = role {
+                        ui.ctx()
+                            .accesskit_node_builder(ui.unique_id(), |node| node.set_role(role));
+                    }
+                    ui.label(format!("Container {slot}"));
+                    if horizontal {
+                        ui.horizontal(|ui| children(ui, Some(slot), step));
+                    } else {
+                        children(ui, Some(slot), step);
+                    }
+                });
+                return;
+            }
+        };
+        if let Some(role) = ITEM_ROLES[(role_pick % 7) as usize] {
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_role(role));
+        }
+    }
 }
