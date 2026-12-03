@@ -44,15 +44,19 @@ pub(crate) enum PendingDomEvent {
     },
     /// DOM focus moved onto a mirrored node; the drain decides whether egui should follow.
     DomFocus(NodeId),
-    /// The lazy activation control was used.
-    Activate,
+    /// The lazy activation control was used. `button_focused` is captured when the event
+    /// fires: by the time the queue is drained, focus may have moved on (eframe can move it to
+    /// the canvas), and focus must still be brought into the mirror.
+    Activate {
+        button_focused: bool,
+    },
 }
 
 impl PendingDomEvent {
     fn target_node(&self) -> Option<NodeId> {
         match self {
             Self::Action(req) => Some(req.target_node),
-            Self::KeyPress(_) | Self::Activate => None,
+            Self::KeyPress(_) | Self::Activate { .. } => None,
             Self::DomFocus(node) => Some(*node),
             Self::SetValue { target_node, .. }
             | Self::ReplaceRange { target_node, .. }
@@ -66,9 +70,10 @@ impl PendingDomEvent {
             Self::Action(req) => {
                 matches!(req.action, Action::SetValue | Action::ReplaceSelectedText)
             }
-            Self::KeyPress(_) | Self::TextSelection { .. } | Self::DomFocus(_) | Self::Activate => {
-                false
-            }
+            Self::KeyPress(_)
+            | Self::TextSelection { .. }
+            | Self::DomFocus(_)
+            | Self::Activate { .. } => false,
         }
     }
 
@@ -82,7 +87,7 @@ impl PendingDomEvent {
                 req.action,
                 Action::SetValue | Action::ReplaceSelectedText | Action::SetTextSelection
             ),
-            Self::KeyPress(_) | Self::DomFocus(_) | Self::Activate => false,
+            Self::KeyPress(_) | Self::DomFocus(_) | Self::Activate { .. } => false,
         }
     }
 }
@@ -144,7 +149,13 @@ pub(crate) fn try_with_bridge_mut<R>(id: u64, f: impl FnOnce(&mut WebDomBridge) 
 
 /// [`crate::WebAccessKitPlugin::activate`], called from application code outside the hooks.
 pub(crate) fn activate_bridge(id: u64) {
-    let cb = try_with_bridge_mut(id, |bridge| bridge.take_activation(false)).flatten();
+    let cb = try_with_bridge_mut(id, |bridge| {
+        let button_focused = bridge.activate_button.as_ref().is_some_and(|btn| {
+            active_element_for(bridge.container.as_ref(), &bridge.document).as_ref() == Some(btn)
+        });
+        bridge.take_activation(false, button_focused)
+    })
+    .flatten();
     if let Some(mut cb) = cb {
         cb();
     }
@@ -220,8 +231,8 @@ pub(crate) fn drain_pending_events(
                         ));
                     }
                 }
-                PendingDomEvent::Activate => {
-                    activate = bridge.take_activation(true);
+                PendingDomEvent::Activate { button_focused } => {
+                    activate = bridge.take_activation(true, button_focused);
                 }
                 PendingDomEvent::KeyPress(key) => {
                     out.push(egui::Event::Key {
@@ -606,12 +617,15 @@ impl WebDomBridge {
         Some(bridge)
     }
 
-    fn take_activation(&mut self, from_dom: bool) -> Option<ActivateCallback> {
+    fn take_activation(
+        &mut self,
+        from_dom: bool,
+        button_focused: bool,
+    ) -> Option<ActivateCallback> {
         if let Some(btn) = self.activate_button.take() {
-            // Removing a focused element drops focus to `document.body`; remember to restore it.
-            if active_element_for(self.container.as_ref(), &self.document)
-                .is_some_and(|active| active == btn)
-            {
+            // A keyboard user was on the button: bring focus into the mirror once it is built,
+            // wherever focus went meanwhile (the body, or eframe's canvas).
+            if button_focused {
                 self.focus_machine.activation_button_removed();
             }
             btn.remove();
@@ -689,7 +703,13 @@ impl WebDomBridge {
                     return;
                 };
                 if target.has_attribute("data-egui-accesskit-activate") {
-                    push_events(&queue, &wakeup, [PendingDomEvent::Activate]);
+                    push_events(
+                        &queue,
+                        &wakeup,
+                        [PendingDomEvent::Activate {
+                            button_focused: true,
+                        }],
+                    );
                     return;
                 }
                 let Some(node_id) = parse_node_id(&target) else {
@@ -719,7 +739,15 @@ impl WebDomBridge {
             if target.has_attribute("data-egui-accesskit-activate") {
                 event.prevent_default();
                 event.stop_propagation();
-                push_events(&queue, &wakeup, [PendingDomEvent::Activate]);
+                let button_focused = target
+                    .owner_document()
+                    .and_then(|doc| active_element_for(target.as_ref(), &doc))
+                    .is_some_and(|active| active == target);
+                push_events(
+                    &queue,
+                    &wakeup,
+                    [PendingDomEvent::Activate { button_focused }],
+                );
                 return;
             }
             let Some(node_id) = parse_node_id(&target) else {
