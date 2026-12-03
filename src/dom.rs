@@ -13,8 +13,8 @@ use web_sys::{
 };
 
 use crate::attrs::{
-    attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper, natively_focusable,
-    text_content,
+    InteractionKind, attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper,
+    natively_focusable, text_content,
 };
 use crate::focus::{FocusAction, FocusAt, FocusEnv, FocusMachine};
 use crate::mapper::{
@@ -42,13 +42,18 @@ pub(crate) enum PendingDomEvent {
         anchor_utf16: usize,
         focus_utf16: usize,
     },
+    /// DOM focus moved onto a mirrored node; the drain decides whether egui should follow.
+    DomFocus(NodeId),
+    /// The lazy activation control was used.
+    Activate,
 }
 
 impl PendingDomEvent {
     fn target_node(&self) -> Option<NodeId> {
         match self {
             Self::Action(req) => Some(req.target_node),
-            Self::KeyPress(_) => None,
+            Self::KeyPress(_) | Self::Activate => None,
+            Self::DomFocus(node) => Some(*node),
             Self::SetValue { target_node, .. }
             | Self::ReplaceRange { target_node, .. }
             | Self::TextSelection { target_node, .. } => Some(*target_node),
@@ -61,7 +66,9 @@ impl PendingDomEvent {
             Self::Action(req) => {
                 matches!(req.action, Action::SetValue | Action::ReplaceSelectedText)
             }
-            Self::KeyPress(_) | Self::TextSelection { .. } => false,
+            Self::KeyPress(_) | Self::TextSelection { .. } | Self::DomFocus(_) | Self::Activate => {
+                false
+            }
         }
     }
 
@@ -75,7 +82,7 @@ impl PendingDomEvent {
                 req.action,
                 Action::SetValue | Action::ReplaceSelectedText | Action::SetTextSelection
             ),
-            Self::KeyPress(_) => false,
+            Self::KeyPress(_) | Self::DomFocus(_) | Self::Activate => false,
         }
     }
 }
@@ -135,16 +142,9 @@ pub(crate) fn try_with_bridge_mut<R>(id: u64, f: impl FnOnce(&mut WebDomBridge) 
     })
 }
 
+/// [`crate::WebAccessKitPlugin::activate`], called from application code outside the hooks.
 pub(crate) fn activate_bridge(id: u64) {
-    activate_bridge_inner(id, false);
-}
-
-fn activate_bridge_from_dom(id: u64) {
-    activate_bridge_inner(id, true);
-}
-
-fn activate_bridge_inner(id: u64, from_dom: bool) {
-    let cb = try_with_bridge_mut(id, |bridge| bridge.take_activation(from_dom)).flatten();
+    let cb = try_with_bridge_mut(id, |bridge| bridge.take_activation(false)).flatten();
     if let Some(mut cb) = cb {
         cb();
     }
@@ -170,11 +170,12 @@ pub(crate) fn drain_pending_events(
         pending.drain(..).collect::<Vec<_>>()
     };
 
-    let deferred = with_bridge_mut(id, |bridge| {
+    let (deferred, activate) = with_bridge_mut(id, |bridge| {
         bridge.dom_action_in_flight = true;
         let current_focus = bridge.tree.focused_id();
         let mut focus_requested = HashSet::new();
         let mut deferred = Vec::new();
+        let mut activate = None;
 
         for event in drained {
             if !deferred.is_empty() {
@@ -186,7 +187,41 @@ pub(crate) fn drain_pending_events(
                     if req.action == Action::Focus {
                         focus_requested.insert(req.target_node);
                     }
+                    if req.action == Action::Click
+                        && bridge
+                            .tree
+                            .spec(req.target_node)
+                            .is_some_and(|s| s.tag == DomTag::Input)
+                    {
+                        // The browser toggles `checked` natively; resync after egui handles the
+                        // click in case it keeps the old state (e.g. indeterminate checkboxes).
+                        bridge.pending_reconcile.insert(req.target_node);
+                    }
                     out.push(egui::Event::AccessKitActionRequest(req));
+                }
+                PendingDomEvent::DomFocus(node) => {
+                    let Some(spec) = bridge.tree.spec(node) else {
+                        continue;
+                    };
+                    if InteractionKind::from_spec(spec) == InteractionKind::Text
+                        && supports_dom_selection(spec)
+                    {
+                        // egui moves its cursor to the end when it gains focus; keep the
+                        // selection the user or browser made in the DOM instead.
+                        bridge
+                            .focus_owned_selection
+                            .insert(node, FOCUS_SELECTION_UPDATES);
+                    }
+                    if spec.focusable && !spec.disabled && Some(node) != bridge.tree.root_id() {
+                        focus_requested.insert(node);
+                        out.push(egui::Event::AccessKitActionRequest(focus_action(node)));
+                        out.push(egui::Event::AccessKitActionRequest(
+                            scroll_into_view_action(node),
+                        ));
+                    }
+                }
+                PendingDomEvent::Activate => {
+                    activate = bridge.take_activation(true);
                 }
                 PendingDomEvent::KeyPress(key) => {
                     out.push(egui::Event::Key {
@@ -298,9 +333,13 @@ pub(crate) fn drain_pending_events(
         if deferred.is_empty() {
             bridge.deferred_focus_target = None;
         }
-        deferred
+        (deferred, activate)
     })
     .unwrap_or_default();
+    // Outside the bridge borrow: this enables AccessKit and requests a repaint.
+    if let Some(mut activate) = activate {
+        activate();
+    }
 
     if !deferred.is_empty() {
         if let Ok(mut pending) = queue.lock() {
@@ -388,38 +427,6 @@ impl Drop for ActiveResizeObserver {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InteractionKind {
-    None,
-    Click,
-    Text,
-    Numeric { unstepped: bool },
-}
-
-impl InteractionKind {
-    fn from_spec(spec: &DomNodeSpec) -> Self {
-        if spec.disabled {
-            return Self::None;
-        }
-        match spec.tag {
-            DomTag::Input => match spec.input_type {
-                Some("checkbox" | "radio") => Self::Click,
-                Some("range") => Self::Numeric {
-                    unstepped: spec.numeric_step.is_none(),
-                },
-                Some("number") if spec.aria_role == Some("spinbutton") => Self::Numeric {
-                    unstepped: spec.numeric_step.is_none(),
-                },
-                _ => Self::Text,
-            },
-            DomTag::TextArea => Self::Text,
-            DomTag::Button | DomTag::Anchor => Self::Click,
-            _ if spec.clickable => Self::Click,
-            _ => Self::None,
-        }
-    }
-}
-
 pub(crate) struct WebDomBridge {
     bridge_id: u64,
     window: Window,
@@ -450,13 +457,17 @@ pub(crate) struct WebDomBridge {
     /// overriding a later egui-driven selection change.
     focus_owned_selection: HashMap<NodeId, u8>,
     /// Elements given a temporary `tabindex="-1"` so a dialog or the root region can hold focus.
-    placeholder_focus: Vec<Element>,
+    /// Some element carries `data-ak-placeholder` (a temporary `tabindex="-1"`), so the next
+    /// idle update must check whether to release it.
+    placeholder_marked: Rc<Cell<bool>>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
-    password_prev: HashMap<NodeId, PasswordBefore>,
+    password_prev: Rc<RefCell<HashMap<NodeId, PasswordBefore>>>,
     pending_reconcile: HashSet<NodeId>,
     dom_action_in_flight: bool,
     deferred_focus_target: Option<NodeId>,
-    viewport_dirty: bool,
+    /// Set by scroll / resize listeners without borrowing the bridge, so a realign they could
+    /// not run themselves still happens on the next update.
+    viewport_dirty: Rc<Cell<bool>>,
     last_dpr: f64,
     last_buf_size: (u32, u32),
     last_canvas_rect: Option<(f64, f64, f64, f64)>,
@@ -576,13 +587,13 @@ impl WebDomBridge {
             syncing_selection: Rc::new(Cell::new(false)),
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
             focus_owned_selection: HashMap::new(),
-            placeholder_focus: Vec::new(),
+            placeholder_marked: Rc::new(Cell::new(false)),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
-            password_prev: HashMap::new(),
+            password_prev: Rc::new(RefCell::new(HashMap::new())),
             pending_reconcile: HashSet::new(),
             dom_action_in_flight: false,
             deferred_focus_target: None,
-            viewport_dirty: true,
+            viewport_dirty: Rc::new(Cell::new(true)),
             last_dpr: 0.0,
             last_buf_size: (0, 0),
             last_canvas_rect: None,
@@ -609,7 +620,7 @@ impl WebDomBridge {
             return None;
         }
         self.activated = true;
-        self.viewport_dirty = true;
+        self.viewport_dirty.set(true);
         if from_dom {
             self.dom_action_in_flight = true;
         }
@@ -620,26 +631,31 @@ impl WebDomBridge {
         self.viewport_listeners.clear();
         self.resize_observer = None;
 
-        let window_target: web_sys::EventTarget = self.window.clone().into();
-        if let Some(l) =
-            add_listener_with_options(&window_target, "scroll", true, true, move |_| {
+        // Viewport listeners mark the viewport dirty without borrowing the bridge, then try to
+        // realign right away; if the bridge is busy, the next update realigns instead.
+        let realign = {
+            let dirty = Rc::clone(&self.viewport_dirty);
+            move || {
+                dirty.set(true);
                 try_with_bridge_mut(id, Self::realign_viewport);
-            })
+            }
+        };
+        let window_target: web_sys::EventTarget = self.window.clone().into();
+        let on_scroll = realign.clone();
+        if let Some(l) =
+            add_listener_with_options(&window_target, "scroll", true, true, move |_| on_scroll())
         {
             self.viewport_listeners.push(l);
         }
+        let on_resize = realign.clone();
         if let Some(l) =
-            add_listener_with_options(&window_target, "resize", false, true, move |_| {
-                try_with_bridge_mut(id, Self::realign_viewport);
-            })
+            add_listener_with_options(&window_target, "resize", false, true, move |_| on_resize())
         {
             self.viewport_listeners.push(l);
         }
 
         if let Some(canvas) = &self.canvas {
-            let closure = Closure::wrap(Box::new(move || {
-                try_with_bridge_mut(id, Self::realign_viewport);
-            }) as Box<dyn FnMut()>);
+            let closure = Closure::wrap(Box::new(realign) as Box<dyn FnMut()>);
             if let Ok(observer) = ResizeObserver::new(closure.as_ref().unchecked_ref()) {
                 observer.observe(canvas);
                 // Content inserted or removed above the canvas moves it without resizing it;
@@ -654,12 +670,16 @@ impl WebDomBridge {
             }
         }
 
+        // The container listeners below never borrow the bridge: they read what they need from
+        // the element (`data-ak-kind`, `type`, `readonly`) and shared state, and queue events.
+        // Decisions that need the tree are made when the queue is drained.
         let container_target: web_sys::EventTarget = self.container.clone().into();
 
         // 1. Focus (capture phase because focus does not bubble).
         let syncing_focus = Rc::clone(&self.syncing_focus);
         let queue = Arc::clone(&self.queue);
         let wakeup = Rc::clone(&self.repaint_wakeup);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) =
             add_listener_with_options(&container_target, "focus", true, true, move |event| {
                 if syncing_focus.get() {
@@ -669,47 +689,21 @@ impl WebDomBridge {
                     return;
                 };
                 if target.has_attribute("data-egui-accesskit-activate") {
-                    activate_bridge_from_dom(id);
+                    push_events(&queue, &wakeup, [PendingDomEvent::Activate]);
                     return;
                 }
                 let Some(node_id) = parse_node_id(&target) else {
                     return;
                 };
-                let should_focus = try_with_bridge_mut(id, |bridge| {
-                    let Some(spec) = bridge.tree.spec(node_id) else {
-                        return false;
-                    };
-                    if InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                        && spec.input_type == Some("password")
-                        && let Some(val) = read_text_value(&target)
-                    {
-                        bridge
-                            .password_prev
-                            .insert(node_id, PasswordBefore::value(val));
-                    }
-                    if InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && supports_dom_selection(spec)
-                    {
-                        // egui moves its cursor to the end when it gains focus; keep the
-                        // selection the user or browser made in the DOM instead.
-                        bridge
-                            .focus_owned_selection
-                            .insert(node_id, FOCUS_SELECTION_UPDATES);
-                    }
-                    spec.focusable && !spec.disabled && Some(node_id) != bridge.tree.root_id()
-                })
-                .unwrap_or(false);
-                if should_focus {
-                    push_events(
-                        &queue,
-                        &wakeup,
-                        [
-                            PendingDomEvent::Action(focus_action(node_id)),
-                            PendingDomEvent::Action(scroll_into_view_action(node_id)),
-                        ],
-                    );
+                if element_is_editable_text(&target)
+                    && element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    passwords
+                        .borrow_mut()
+                        .insert(node_id, PasswordBefore::value(value));
                 }
+                push_events(&queue, &wakeup, [PendingDomEvent::DomFocus(node_id)]);
             })
         {
             self.viewport_listeners.push(l);
@@ -725,38 +719,27 @@ impl WebDomBridge {
             if target.has_attribute("data-egui-accesskit-activate") {
                 event.prevent_default();
                 event.stop_propagation();
-                activate_bridge_from_dom(id);
+                push_events(&queue, &wakeup, [PendingDomEvent::Activate]);
                 return;
             }
             let Some(node_id) = parse_node_id(&target) else {
                 return;
             };
-            let clickable_anchor = try_with_bridge_mut(id, |bridge| {
-                let spec = bridge.tree.spec(node_id)?;
-                if InteractionKind::from_spec(spec) != InteractionKind::Click {
-                    return None;
-                }
-                if spec.tag == DomTag::Input {
-                    // The browser toggles `checked` natively; resync after egui handles the
-                    // click in case it keeps the old state (e.g. indeterminate checkboxes).
-                    bridge.pending_reconcile.insert(node_id);
-                }
-                Some(spec.tag == DomTag::Anchor)
-            })
-            .flatten();
-            if let Some(is_anchor) = clickable_anchor {
-                if is_anchor {
-                    event.prevent_default();
-                }
-                event.stop_propagation();
-                push_action(&queue, &wakeup, click_action(node_id));
+            if element_kind(&target) != InteractionKind::Click {
+                return;
             }
+            if target.tag_name().eq_ignore_ascii_case("A") {
+                event.prevent_default();
+            }
+            event.stop_propagation();
+            push_action(&queue, &wakeup, click_action(node_id));
         }) {
             self.viewport_listeners.push(l);
         }
 
         // 3. BeforeInput delegation: snapshot a password field's value and selection, so the
         // `input` that follows can be forwarded as the exact edit instead of a value diff.
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "beforeinput",
@@ -771,34 +754,31 @@ impl WebDomBridge {
                 if input.is_some_and(InputEvent::is_composing) {
                     return;
                 }
-                try_with_bridge_mut(id, |bridge| {
-                    if let Some(spec) = bridge.tree.spec(node_id)
-                        && InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                        && spec.input_type == Some("password")
-                        && let Some(value) = read_text_value(&target)
-                    {
-                        let selection =
-                            read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
-                        let data = input
-                            .filter(|ie| ie.input_type().starts_with("insert"))
-                            .and_then(InputEvent::data);
-                        bridge.password_prev.insert(
-                            node_id,
-                            PasswordBefore {
-                                value,
-                                selection,
-                                data,
-                            },
-                        );
-                    }
-                });
+                if element_is_editable_text(&target)
+                    && element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    let selection = read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                    let data = input
+                        .filter(|ie| ie.input_type().starts_with("insert"))
+                        .and_then(InputEvent::data);
+                    passwords.borrow_mut().insert(
+                        node_id,
+                        PasswordBefore {
+                            value,
+                            selection,
+                            data,
+                        },
+                    );
+                }
             },
         ) {
             self.viewport_listeners.push(l);
         }
 
         // 4. CompositionStart delegation.
+        let passwords = Rc::clone(&self.password_prev);
+        let composing = Rc::clone(&self.composing_nodes);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "compositionstart",
@@ -808,36 +788,25 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let hit = try_with_bridge_mut(id, |bridge| {
-                    if let Some(spec) = bridge.tree.spec(node_id)
-                        && InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                    {
-                        // The selection now is exactly what the composition will replace.
-                        if spec.input_type == Some("password")
-                            && let Some(value) = read_text_value(&target)
-                        {
-                            let selection =
-                                read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
-                            bridge.password_prev.insert(
-                                node_id,
-                                PasswordBefore {
-                                    value,
-                                    selection,
-                                    data: None,
-                                },
-                            );
-                        }
-                        bridge.composing_nodes.borrow_mut().insert(node_id);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-                if hit {
-                    event.stop_propagation();
+                if !element_is_editable_text(&target) {
+                    return;
                 }
+                // The selection now is exactly what the composition will replace.
+                if element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    let selection = read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                    passwords.borrow_mut().insert(
+                        node_id,
+                        PasswordBefore {
+                            value,
+                            selection,
+                            data: None,
+                        },
+                    );
+                }
+                composing.borrow_mut().insert(node_id);
+                event.stop_propagation();
             },
         ) {
             self.viewport_listeners.push(l);
@@ -848,62 +817,30 @@ impl WebDomBridge {
         let wakeup = Rc::clone(&self.repaint_wakeup);
         let dom_owned = Rc::clone(&self.dom_owned_selection);
         let composing = Rc::clone(&self.composing_nodes);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) =
             add_listener_with_options(&container_target, "input", false, true, move |event| {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let is_composing = event
-                    .dyn_ref::<InputEvent>()
-                    .is_some_and(|ie| ie.is_composing());
-                let action = try_with_bridge_mut(id, |bridge| {
-                    let spec = bridge.tree.spec(node_id)?;
-                    match InteractionKind::from_spec(spec) {
-                        InteractionKind::Text if !spec.read_only => Some(Ok((
-                            spec.input_type == Some("password"),
-                            bridge.password_prev.get(&node_id).cloned(),
-                        ))),
-                        InteractionKind::Numeric { .. } => {
-                            let val = target
-                                .dyn_ref::<HtmlInputElement>()?
-                                .value()
-                                .parse::<f64>()
-                                .ok()?;
-                            Some(Err(val))
-                        }
-                        _ => None,
+                if element_is_editable_text(&target) {
+                    event.stop_propagation();
+                    let is_composing = event
+                        .dyn_ref::<InputEvent>()
+                        .is_some_and(|ie| ie.is_composing());
+                    if is_composing {
+                        composing.borrow_mut().insert(node_id);
+                        return;
                     }
-                })
-                .flatten();
-
-                match action {
-                    Some(Ok((is_pw, prev_pw))) => {
-                        event.stop_propagation();
-                        if is_composing {
-                            composing.borrow_mut().insert(node_id);
-                            return;
-                        }
-                        composing.borrow_mut().remove(&node_id);
-                        if let Some(pw) = commit_text_value(
-                            &target,
-                            node_id,
-                            is_pw.then(|| prev_pw.unwrap_or_default()).as_ref(),
-                            &dom_owned,
-                            &queue,
-                            &wakeup,
-                        ) {
-                            try_with_bridge_mut(id, |bridge| {
-                                bridge
-                                    .password_prev
-                                    .insert(node_id, PasswordBefore::value(pw));
-                            });
-                        }
-                    }
-                    Some(Err(val)) => {
-                        event.stop_propagation();
-                        push_action(&queue, &wakeup, set_numeric_value_action(node_id, val));
-                    }
-                    None => {}
+                    composing.borrow_mut().remove(&node_id);
+                    commit_from_dom(&target, node_id, &passwords, &dom_owned, &queue, &wakeup);
+                } else if let InteractionKind::Numeric { .. } = element_kind(&target)
+                    && let Some(val) = target
+                        .dyn_ref::<HtmlInputElement>()
+                        .and_then(|input| input.value().parse::<f64>().ok())
+                {
+                    event.stop_propagation();
+                    push_action(&queue, &wakeup, set_numeric_value_action(node_id, val));
                 }
             })
         {
@@ -915,6 +852,7 @@ impl WebDomBridge {
         let wakeup = Rc::clone(&self.repaint_wakeup);
         let dom_owned = Rc::clone(&self.dom_owned_selection);
         let composing = Rc::clone(&self.composing_nodes);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "compositionend",
@@ -924,36 +862,10 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let text_info = try_with_bridge_mut(id, |bridge| {
-                    let spec = bridge.tree.spec(node_id)?;
-                    if InteractionKind::from_spec(spec) == InteractionKind::Text && !spec.read_only
-                    {
-                        Some((
-                            spec.input_type == Some("password"),
-                            bridge.password_prev.get(&node_id).cloned(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-                if let Some((is_pw, prev_pw)) = text_info {
+                if element_is_editable_text(&target) {
                     event.stop_propagation();
                     composing.borrow_mut().remove(&node_id);
-                    if let Some(pw) = commit_text_value(
-                        &target,
-                        node_id,
-                        is_pw.then(|| prev_pw.unwrap_or_default()).as_ref(),
-                        &dom_owned,
-                        &queue,
-                        &wakeup,
-                    ) {
-                        try_with_bridge_mut(id, |bridge| {
-                            bridge
-                                .password_prev
-                                .insert(node_id, PasswordBefore::value(pw));
-                        });
-                    }
+                    commit_from_dom(&target, node_id, &passwords, &dom_owned, &queue, &wakeup);
                 }
             },
         ) {
@@ -972,7 +884,9 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                if is_selectable_text(id, node_id) {
+                if element_kind(&target) == InteractionKind::Text
+                    && element_supports_selection(&target)
+                {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -1000,7 +914,9 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                if is_selectable_text(id, node_id) {
+                if element_kind(&target) == InteractionKind::Text
+                    && element_supports_selection(&target)
+                {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -1008,9 +924,12 @@ impl WebDomBridge {
             self.viewport_listeners.push(l);
         }
 
-        // 9. Keydown delegation (Escape/Enter forwarding, PageUp/PageDown scrolling, slider stepping, click keys).
+        // 9. Keydown delegation (Escape/Enter forwarding, Tab trap, PageUp/PageDown scrolling,
+        // slider stepping, click keys).
         let queue = Arc::clone(&self.queue);
         let wakeup = Rc::clone(&self.repaint_wakeup);
+        let container = self.container.clone();
+        let placeholder_marked = Rc::clone(&self.placeholder_marked);
         if let Some(l) = add_listener(&container_target, "keydown", move |event| {
             let Some(kb) = event.dyn_ref::<KeyboardEvent>() else {
                 return;
@@ -1028,53 +947,38 @@ impl WebDomBridge {
             if key == "Tab"
                 && !kb.is_composing()
                 && let Some(current) = event.target().and_then(|t| t.dyn_into::<Element>().ok())
+                && let Some(next) =
+                    tab_trap_target(&container, &current, kb.shift_key(), &placeholder_marked)
             {
-                let backwards = kb.shift_key();
-                let next =
-                    try_with_bridge_mut(id, |bridge| bridge.modal_tab_target(&current, backwards))
-                        .flatten();
-                if let Some(next) = next {
-                    event.prevent_default();
-                    event.stop_propagation();
-                    // Focus moves after the bridge borrow ends; the focus listener then reports
-                    // the change to egui.
-                    if let Some(html) = next.dyn_ref::<HtmlElement>() {
-                        let options = FocusOptions::new();
-                        options.set_prevent_scroll(true);
-                        let _ = html.focus_with_options(&options);
-                    }
+                event.prevent_default();
+                event.stop_propagation();
+                // The focus listener reports the change to egui.
+                if let Some(html) = next.dyn_ref::<HtmlElement>() {
+                    let options = FocusOptions::new();
+                    options.set_prevent_scroll(true);
+                    let _ = html.focus_with_options(&options);
                 }
             }
             let Some((target, node_id)) = event_node_target(&event) else {
                 return;
             };
-            match key.as_str() {
-                "PageDown" | "PageUp" if !target.tag_name().eq_ignore_ascii_case("TEXTAREA") => {
-                    event.prevent_default();
-                    event.stop_propagation();
-                    let action = if key == "PageDown" {
-                        Action::ScrollDown
-                    } else {
-                        Action::ScrollUp
-                    };
-                    push_action(&queue, &wakeup, scroll_action(node_id, action));
-                    return;
-                }
-                _ => {}
-            }
-            let info = try_with_bridge_mut(id, |bridge| {
-                bridge
-                    .tree
-                    .spec(node_id)
-                    .map(|s| (InteractionKind::from_spec(s), s.tag))
-            })
-            .flatten();
-            let Some((kind, tag)) = info else {
+            if matches!(key.as_str(), "PageDown" | "PageUp")
+                && !target.tag_name().eq_ignore_ascii_case("TEXTAREA")
+            {
+                event.prevent_default();
+                event.stop_propagation();
+                let action = if key == "PageDown" {
+                    Action::ScrollDown
+                } else {
+                    Action::ScrollUp
+                };
+                push_action(&queue, &wakeup, scroll_action(node_id, action));
                 return;
-            };
-            match kind {
+            }
+            let tag = target.tag_name().to_ascii_uppercase();
+            match element_kind(&target) {
                 InteractionKind::Click => {
-                    if !matches!(tag, DomTag::Button | DomTag::Anchor | DomTag::Input)
+                    if !matches!(tag.as_str(), "BUTTON" | "A" | "INPUT")
                         && matches!(key.as_str(), "Enter" | " ")
                     {
                         event.prevent_default();
@@ -1084,7 +988,7 @@ impl WebDomBridge {
                 }
                 InteractionKind::Text => {
                     if key == "Enter"
-                        && tag == DomTag::Input
+                        && tag == "INPUT"
                         && !kb.is_composing()
                         && !kb.shift_key()
                         && !kb.ctrl_key()
@@ -1235,7 +1139,7 @@ impl WebDomBridge {
                     .root_id()
                     .and_then(|id| self.elements.get(&id).cloned());
                 if let Some(root) = &root {
-                    self.make_placeholder_focusable(root);
+                    mark_placeholder(root, &self.placeholder_marked);
                 }
                 (root, true)
             }
@@ -1247,7 +1151,7 @@ impl WebDomBridge {
             FocusAction::DialogPlaceholder => {
                 let dialog = self.find_top_modal_element();
                 if let Some(dialog) = &dialog {
-                    self.make_placeholder_focusable(dialog);
+                    mark_placeholder(dialog, &self.placeholder_marked);
                 }
                 (dialog, false)
             }
@@ -1263,26 +1167,21 @@ impl WebDomBridge {
         }
     }
 
-    /// Lets a normally unfocusable dialog or root element hold focus until a real control can.
-    fn make_placeholder_focusable(&mut self, el: &Element) {
-        let _ = el.set_attribute("tabindex", "-1");
-        if !self.placeholder_focus.contains(el) {
-            self.placeholder_focus.push(el.clone());
-        }
-    }
-
     /// Restores the `tabindex` of placeholders that no longer hold focus.
     fn release_placeholder_focus(&mut self) {
-        if self.placeholder_focus.is_empty() {
+        if !self.placeholder_marked.replace(false) {
             return;
         }
+        let Ok(marked) = self.container.query_selector_all("[data-ak-placeholder]") else {
+            return;
+        };
         let active = active_element_for(self.container.as_ref(), &self.document);
-        let mut kept = Vec::new();
-        for el in self.placeholder_focus.drain(..) {
+        for el in (0..marked.length()).filter_map(|i| marked.item(i)?.dyn_into::<Element>().ok()) {
             if active.as_ref() == Some(&el) {
-                kept.push(el);
+                self.placeholder_marked.set(true);
                 continue;
             }
+            let _ = el.remove_attribute("data-ak-placeholder");
             let own = parse_node_id(&el)
                 .and_then(|id| self.tree.spec(id))
                 .is_some_and(|s| s.focusable && !s.disabled && !natively_focusable(s.tag));
@@ -1292,11 +1191,10 @@ impl WebDomBridge {
                 let _ = el.remove_attribute("tabindex");
             }
         }
-        self.placeholder_focus = kept;
     }
 
     pub(crate) fn realign_viewport(&mut self) {
-        self.viewport_dirty = true;
+        self.viewport_dirty.set(true);
         let (scale, scale_changed) = self.sync_viewport();
         if scale_changed {
             self.reapply_all_bounds(scale);
@@ -1317,7 +1215,7 @@ impl WebDomBridge {
         self.focus_machine = FocusMachine::default();
         self.dom_owned_selection.borrow_mut().clear();
         self.composing_nodes.borrow_mut().clear();
-        self.password_prev.clear();
+        self.password_prev.borrow_mut().clear();
         self.pending_reconcile.clear();
         self.hoisted_children.clear();
         self.elements.clear();
@@ -1350,7 +1248,9 @@ impl WebDomBridge {
                     && let Some(value) = read_text_value(el)
                 {
                     // The DOM value may have just been re-masked: it is the next edit's baseline.
-                    self.password_prev.insert(id, PasswordBefore::value(value));
+                    self.password_prev
+                        .borrow_mut()
+                        .insert(id, PasswordBefore::value(value));
                 }
             }
         }
@@ -1368,9 +1268,14 @@ impl WebDomBridge {
         }
         self.modal_dirty = false;
         self.clear_modal_inert();
+        if let Ok(Some(old)) = self.container.query_selector("[data-ak-top-modal]") {
+            let _ = old.remove_attribute("data-ak-top-modal");
+        }
         let Some(modal_el) = self.find_top_modal_element() else {
             return;
         };
+        // Marked for the keydown listener's Tab trap, which reads the DOM, not the bridge.
+        let _ = modal_el.set_attribute("data-ak-top-modal", "");
 
         let container_el = self.container.clone();
         let mut current = modal_el;
@@ -1387,31 +1292,6 @@ impl WebDomBridge {
                 break;
             }
             current = parent;
-        }
-    }
-
-    /// While a modal is open, keeps Tab / Shift+Tab focus inside it (focus trap).
-    ///
-    /// Returns the element that should take focus when `current` sits at the edge of the
-    /// dialog. `None` leaves the browser's native Tab movement alone.
-    fn modal_tab_target(&mut self, current: &Element, backwards: bool) -> Option<Element> {
-        let modal = self.find_top_modal_element()?;
-        let focusables: Vec<Element> = match modal.query_selector_all(FOCUSABLE_SELECTOR) {
-            Ok(list) => (0..list.length())
-                .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
-            // Nothing inside the dialog can take focus; keep it on the dialog itself.
-            self.make_placeholder_focusable(&modal);
-            return Some(modal);
-        };
-        let index = focusables.iter().position(|el| el == current);
-        if backwards {
-            (index.is_none_or(|i| i == 0)).then(|| last.clone())
-        } else {
-            (index.is_none_or(|i| i + 1 == focusables.len())).then(|| first.clone())
         }
     }
 
@@ -1463,14 +1343,14 @@ impl WebDomBridge {
             .and_then(|c| c.dyn_ref::<HtmlCanvasElement>())
             .map_or((0, 0), |c| (c.width(), c.height()));
 
-        if !self.viewport_dirty
+        if !self.viewport_dirty.get()
             && self.last_dpr == dpr
             && self.last_buf_size == buf_size
             && let Some(scale) = self.last_scale
         {
             return (scale, false);
         }
-        self.viewport_dirty = false;
+        self.viewport_dirty.set(false);
         self.last_dpr = dpr;
         self.last_buf_size = buf_size;
 
@@ -1563,7 +1443,7 @@ impl WebDomBridge {
             self.modal_dirty = true;
         }
         if spec.input_type != Some("password") {
-            self.password_prev.remove(&id);
+            self.password_prev.borrow_mut().remove(&id);
         }
 
         let desired_tag = element_tag_name(&spec);
@@ -1619,7 +1499,9 @@ impl WebDomBridge {
             && let Some(value) = read_text_value(&element)
         {
             // The DOM value may have just been re-masked: it is the next edit's baseline.
-            self.password_prev.insert(id, PasswordBefore::value(value));
+            self.password_prev
+                .borrow_mut()
+                .insert(id, PasswordBefore::value(value));
         }
         if attr_old.is_none_or(|o| o.bounds != spec.bounds) {
             apply_bounds(
@@ -1754,7 +1636,7 @@ impl WebDomBridge {
         if self.modal_nodes.remove(&id) {
             self.modal_dirty = true;
         }
-        self.password_prev.remove(&id);
+        self.password_prev.borrow_mut().remove(&id);
         self.dom_owned_selection.borrow_mut().remove(&id);
         self.composing_nodes.borrow_mut().remove(&id);
         self.pending_reconcile.remove(&id);
@@ -1899,6 +1781,94 @@ impl FocusEnv for DomFocusEnv<'_> {
     }
 }
 
+/// How the element's node is operated, from the `data-ak-kind` stamp.
+fn element_kind(element: &Element) -> InteractionKind {
+    InteractionKind::from_attr(element.get_attribute("data-ak-kind").as_deref())
+}
+
+/// An editable text field (a read-only one is left alone).
+fn element_is_editable_text(element: &Element) -> bool {
+    element_kind(element) == InteractionKind::Text && !element.has_attribute("readonly")
+}
+
+fn element_is_password(element: &Element) -> bool {
+    element.get_attribute("type").as_deref() == Some("password")
+}
+
+/// The element supports the selection API (`email` and `number` inputs throw).
+fn element_supports_selection(element: &Element) -> bool {
+    element.tag_name().eq_ignore_ascii_case("TEXTAREA")
+        || (element.tag_name().eq_ignore_ascii_case("INPUT")
+            && matches!(
+                element.get_attribute("type").as_deref(),
+                None | Some("text" | "search" | "url" | "password")
+            ))
+}
+
+/// Commits a text field's DOM value to egui and stores the next password baseline.
+fn commit_from_dom(
+    target: &Element,
+    node_id: NodeId,
+    passwords: &RefCell<HashMap<NodeId, PasswordBefore>>,
+    dom_owned: &RefCell<HashSet<NodeId>>,
+    queue: &ActionQueue,
+    wakeup: &RepaintWakeup,
+) {
+    let prev = element_is_password(target).then(|| {
+        passwords
+            .borrow()
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default()
+    });
+    if let Some(next) = commit_text_value(target, node_id, prev.as_ref(), dom_owned, queue, wakeup)
+    {
+        passwords
+            .borrow_mut()
+            .insert(node_id, PasswordBefore::value(next));
+    }
+}
+
+/// Lets a normally unfocusable dialog or root element hold focus until a real control can.
+fn mark_placeholder(element: &Element, marked: &Cell<bool>) {
+    let _ = element.set_attribute("tabindex", "-1");
+    let _ = element.set_attribute("data-ak-placeholder", "");
+    marked.set(true);
+}
+
+/// While a modal is open, keeps Tab / Shift+Tab focus inside it (focus trap).
+///
+/// Returns the element that should take focus when `current` sits at the edge of the top
+/// dialog. `None` leaves the browser's native Tab movement alone.
+fn tab_trap_target(
+    container: &Element,
+    current: &Element,
+    backwards: bool,
+    marked: &Cell<bool>,
+) -> Option<Element> {
+    let modal = container
+        .query_selector("[data-ak-top-modal]")
+        .ok()
+        .flatten()?;
+    let focusables: Vec<Element> = match modal.query_selector_all(FOCUSABLE_SELECTOR) {
+        Ok(list) => (0..list.length())
+            .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
+        // Nothing inside the dialog can take focus; keep it on the dialog itself.
+        mark_placeholder(&modal, marked);
+        return Some(modal);
+    };
+    let index = focusables.iter().position(|el| el == current);
+    if backwards {
+        (index.is_none_or(|i| i == 0)).then(|| last.clone())
+    } else {
+        (index.is_none_or(|i| i + 1 == focusables.len())).then(|| first.clone())
+    }
+}
+
 /// Selector for keyboard-focusable mirrored controls, used for dialog focus entry and trapping.
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([aria-disabled='true']), \
      input:not([disabled]):not([type='hidden']):not([aria-disabled='true']), \
@@ -2012,15 +1982,6 @@ fn element_tag_name(spec: &DomNodeSpec) -> &'static str {
     } else {
         spec.tag.as_str()
     }
-}
-
-fn is_selectable_text(bridge_id: u64, node_id: NodeId) -> bool {
-    try_with_bridge_mut(bridge_id, |bridge| {
-        bridge.tree.spec(node_id).is_some_and(|s| {
-            InteractionKind::from_spec(s) == InteractionKind::Text && supports_dom_selection(s)
-        })
-    })
-    .unwrap_or(false)
 }
 
 fn supports_dom_selection(spec: &DomNodeSpec) -> bool {
