@@ -828,6 +828,35 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  test("controls stay aligned when the host page moves the canvas without resizing it", async ({
+    page,
+  }) => {
+    // A margin change moves the canvas but resizes neither the canvas nor the document, so no
+    // resize, scroll or ResizeObserver event fires.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const mirrorOffset = () =>
+      page.evaluate(() => {
+        const canvas = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const mirror = document
+          .querySelector('[data-egui-accesskit="true"]')
+          .getBoundingClientRect();
+        return [Math.round(mirror.left - canvas.left), Math.round(mirror.top - canvas.top)];
+      });
+
+    await page.evaluate(() => {
+      document.getElementById("the_canvas_id").style.margin = "30px 0 0 40px";
+    });
+    await expect.poll(mirrorOffset).toEqual([0, 0]);
+    await clickWithMouse(page, incBtn);
+    await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
+    expect(errors).toEqual([]);
+  });
+
   test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
     const errors = [];
     page.on("pageerror", (err) => errors.push(err.message));
