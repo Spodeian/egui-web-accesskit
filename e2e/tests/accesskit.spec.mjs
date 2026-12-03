@@ -781,6 +781,45 @@ test.describe("egui-web-accesskit E2E", () => {
     await context.close();
   });
 
+  test("controls stay aligned when the host page pads the canvas", async ({ page }) => {
+    // egui draws into the canvas content box, which starts after the padding, and eframe maps
+    // pointers from there too. The mirror must start at the same place. Under content-box
+    // sizing the padding resizes only the border box; under border-box only the content box.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const mirrorOffset = () =>
+      page.evaluate(() => {
+        const canvas = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const mirror = document
+          .querySelector('[data-egui-accesskit="true"]')
+          .getBoundingClientRect();
+        return [Math.round(mirror.left - canvas.left), Math.round(mirror.top - canvas.top)];
+      });
+
+    const cases = [
+      ["content-box", "36px 0 0 48px", [48, 36]],
+      ["border-box", "20px 0 0 30px", [30, 20]],
+    ];
+    for (const [i, [sizing, padding, offset]] of cases.entries()) {
+      await page.evaluate(
+        ([sizing, padding]) => {
+          const canvas = document.getElementById("the_canvas_id");
+          canvas.style.boxSizing = sizing;
+          canvas.style.padding = padding;
+        },
+        [sizing, padding]
+      );
+      await expect.poll(mirrorOffset).toEqual(offset);
+      await clickWithMouse(page, incBtn);
+      await expect(overlay.getByText(`Button clicked ${i + 1} times`)).toBeAttached();
+    }
+    expect(errors).toEqual([]);
+  });
+
   test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
     const errors = [];
     page.on("pageerror", (err) => errors.push(err.message));

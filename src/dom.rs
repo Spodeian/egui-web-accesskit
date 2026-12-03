@@ -428,13 +428,15 @@ impl Drop for AttachedListener {
 }
 
 struct ActiveResizeObserver {
-    observer: ResizeObserver,
+    observers: Vec<ResizeObserver>,
     _closure: Closure<dyn FnMut()>,
 }
 
 impl Drop for ActiveResizeObserver {
     fn drop(&mut self) {
-        self.observer.disconnect();
+        for observer in &self.observers {
+            observer.disconnect();
+        }
     }
 }
 
@@ -680,8 +682,17 @@ impl WebDomBridge {
                 if let Some(root) = self.document.document_element() {
                     observer.observe(&root);
                 }
+                let mut observers = vec![observer];
+                // Padding or a border moves the content box without resizing it under
+                // `box-sizing: content-box`, but it still resizes the border box.
+                if let Ok(border) = ResizeObserver::new(closure.as_ref().unchecked_ref()) {
+                    let options = web_sys::ResizeObserverOptions::new();
+                    options.set_box(web_sys::ResizeObserverBoxOptions::BorderBox);
+                    border.observe_with_options(canvas, &options);
+                    observers.push(border);
+                }
                 self.resize_observer = Some(ActiveResizeObserver {
-                    observer,
+                    observers,
                     _closure: closure,
                 });
             }
@@ -1405,15 +1416,34 @@ impl WebDomBridge {
                 1.0
             };
 
-            let origin_x = rect.left() + client_left * ratio_x;
-            let origin_y = rect.top() + client_top * ratio_y;
+            // egui draws into the content box, after border and padding; `client*` covers only
+            // the border, so the padding comes from the computed style.
+            let style_px = |style: &web_sys::CssStyleDeclaration, name: &str| {
+                style
+                    .get_property_value(name)
+                    .ok()
+                    .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
+            let [pad_l, pad_t, pad_r, pad_b] = match self.window.get_computed_style(canvas) {
+                Ok(Some(cs)) => [
+                    style_px(&cs, "padding-left"),
+                    style_px(&cs, "padding-top"),
+                    style_px(&cs, "padding-right"),
+                    style_px(&cs, "padding-bottom"),
+                ],
+                _ => [0.0; 4],
+            };
+            let origin_x = rect.left() + (client_left + pad_l) * ratio_x;
+            let origin_y = rect.top() + (client_top + pad_t) * ratio_y;
             let content_w = if client_w > 0.0 {
-                client_w * ratio_x
+                (client_w - pad_l - pad_r).max(0.0) * ratio_x
             } else {
                 rect.width()
             };
             let content_h = if client_h > 0.0 {
-                client_h * ratio_y
+                (client_h - pad_t - pad_b).max(0.0) * ratio_y
             } else {
                 rect.height()
             };
