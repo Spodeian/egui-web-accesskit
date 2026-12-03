@@ -17,6 +17,7 @@ The crate versions mirror `egui`'s minor version:
 - CI: per-branch GitHub Pages publishing, a post-deploy smoke test, formatting, licence (`cargo-deny`) and Prettier gates. Firefox runs headed under Xvfb as a non-required job.
 
 ### Changed
+- Managed DOM attributes are now computed as data: `dom_attributes(spec)` returns the full attribute set, and the bridge writes only the entries that differ from the old spec's set. This replaces 35 hand-written per-attribute change checks, so an attribute can no longer go stale because a check missed a field it depends on. It also removes `min`, `max` and `step` from an `<input>` whose type changes away from `range`, which the old checks left behind.
 - Demo wasm: 5.69 MB to 4.23 MB raw, and 1.76 MB to 1.56 MB gzipped. The JS glue is not minified, because trunk's subresource-integrity hash would break.
 
 ### Fixed

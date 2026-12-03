@@ -12,12 +12,16 @@ use web_sys::{
     ShadowRoot, Window,
 };
 
+use crate::attrs::{
+    attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper, natively_focusable,
+    text_content,
+};
 use crate::mapper::{
     DomNodeSpec, DomTag, TreeBridge, TreeDelta, click_action, decrement_action, focus_action,
     increment_action, replace_selected_text_action, scroll_action, scroll_into_view_action,
     set_numeric_value_action, set_value_action,
 };
-use egui::accesskit::{Action, ActionRequest, Invalid, Live, NodeId, Orientation, Rect, Toggled};
+use egui::accesskit::{Action, ActionRequest, NodeId, Rect, Toggled};
 
 pub(crate) enum PendingDomEvent {
     Action(ActionRequest),
@@ -2179,26 +2183,6 @@ fn push_text_event(
     }
 }
 
-fn safe_href(url: Option<&str>) -> &str {
-    // Compare bytes: slicing the `&str` at a fixed index panics on non-ASCII URLs.
-    let has_scheme = |u: &str, scheme: &str| {
-        u.as_bytes()
-            .get(..scheme.len())
-            .is_some_and(|b| b.eq_ignore_ascii_case(scheme.as_bytes()))
-    };
-    match url {
-        Some(u)
-            if ["https://", "http://", "mailto:"]
-                .iter()
-                .any(|s| has_scheme(u, s))
-                || u.starts_with('#') =>
-        {
-            u
-        }
-        _ => "#",
-    }
-}
-
 /// Single-byte glyph used for masked characters inside the DOM `<input type="password">`.
 const DOM_PASSWORD_MASK: char = '*';
 
@@ -2302,49 +2286,11 @@ fn password_diff_utf16(old: &str, new: &str, caret: Option<usize>) -> (usize, us
     (prefix, old_u16.len() - suffix, inserted)
 }
 
-fn dom_element_id(bridge_id: u64, node_id: NodeId) -> String {
-    format!("egui-ak-{bridge_id}-{}", node_id.0)
-}
-
 fn is_leaf_tag(tag: DomTag) -> bool {
     matches!(
         tag,
         DomTag::Button | DomTag::Input | DomTag::TextArea | DomTag::Anchor
     )
-}
-
-fn effective_role_for(spec: &DomNodeSpec) -> Option<&'static str> {
-    let base_role = match spec.aria_role {
-        Some("meter" | "scrollbar") if spec.numeric_value.is_none() => None,
-        other => other,
-    };
-    if base_role.is_none()
-        && spec.tag == DomTag::Div
-        && (spec.label.is_some() || spec.description.is_some())
-    {
-        Some("group")
-    } else {
-        base_role
-    }
-}
-
-/// Accessible name written to `aria-label`: the explicit label, else a role-based fallback.
-fn accessible_name(spec: &DomNodeSpec) -> Option<&str> {
-    spec.label
-        .as_deref()
-        .or_else(|| match effective_role_for(spec) {
-            Some("dialog") => Some("Dialog"),
-            Some("alertdialog") => Some("Alert dialog"),
-            Some("progressbar") => Some("Progress"),
-            Some("listbox") => Some("Options"),
-            Some("combobox") => spec
-                .value
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(Some("Select")),
-            Some("spinbutton") => Some("Numeric input"),
-            _ => None,
-        })
 }
 
 fn sync_disclosure_attrs(
@@ -2353,27 +2299,9 @@ fn sync_disclosure_attrs(
     hoisted: Option<&[NodeId]>,
     bridge_id: u64,
 ) {
-    let effective_role = effective_role_for(spec);
-    let hoisted = hoisted.filter(|children| !children.is_empty());
-    let expanded = if hoisted.is_some() {
-        Some("true")
-    } else if let Some(exp) = spec.expanded {
-        Some(if exp { "true" } else { "false" })
-    } else if effective_role == Some("combobox") {
-        Some("false")
-    } else {
-        None
-    };
-    set_optional_attr(element, "aria-expanded", expanded);
-
-    let controls = hoisted.map(|children| {
-        children
-            .iter()
-            .map(|child_id| dom_element_id(bridge_id, *child_id))
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
-    set_optional_attr(element, "aria-controls", controls.as_deref());
+    for (name, value) in disclosure(spec, hoisted, bridge_id) {
+        set_optional_attr(element, name, value.as_deref());
+    }
 }
 
 fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
@@ -2450,307 +2378,20 @@ fn apply_dom_attributes(
     hoisted: Option<&[NodeId]>,
     bridge_id: u64,
 ) {
-    let effective_role = effective_role_for(spec);
-    let old_effective_role = old.and_then(effective_role_for);
-    let role_changed = old.is_none_or(|_| old_effective_role != effective_role);
-    let supports_range_aria = matches!(
-        effective_role,
-        Some("slider" | "spinbutton" | "progressbar" | "scrollbar" | "meter")
-    ) || matches!(spec.input_type, Some("range" | "number"));
-
-    if role_changed {
-        set_optional_attr(element, "role", effective_role);
-    }
-    // Only rewrite `aria-label` when the accessible name really changes. Rewriting it on every
-    // value change (e.g. each keystroke in a text field) makes Chromium report a name change,
-    // which screen readers announce again, for example as "blank" after Backspace.
-    if role_changed || old.is_none_or(|o| accessible_name(o) != accessible_name(spec)) {
-        set_optional_attr(element, "aria-label", accessible_name(spec));
-    }
-    if old.is_none_or(|o| o.description != spec.description) {
-        set_optional_attr(element, "aria-description", spec.description.as_deref());
-    }
-    if old.is_none_or(|o| o.placeholder != spec.placeholder) {
-        set_optional_attr(element, "placeholder", spec.placeholder.as_deref());
-    }
-    if role_changed
-        || old.is_none_or(|o| {
-            o.input_type != spec.input_type
-                || o.numeric_value != spec.numeric_value
-                || o.value != spec.value
-        })
-    {
-        set_optional_attr(
-            element,
-            "aria-valuetext",
-            supports_range_aria
-                .then(|| spec.numeric_value.and(spec.value.as_deref()))
-                .flatten(),
-        );
+    // Attributes: compute the full managed set for the old and new spec and write the
+    // difference, so no attribute depends on a hand-written list of what it reads.
+    let new_attrs = dom_attributes(spec, hoisted, bridge_id);
+    let old_attrs = old.map(|o| dom_attributes(o, hoisted, bridge_id));
+    for (name, value) in attribute_changes(old_attrs.as_ref(), &new_attrs) {
+        set_optional_attr(element, name, value);
     }
 
-    if old.is_none_or(|o| o.heading_level != spec.heading_level) {
-        let heading_level = spec.heading_level.map(|n| n.to_string());
-        set_optional_attr(element, "aria-level", heading_level.as_deref());
-    }
-    if old.is_none_or(|o| o.modal != spec.modal) {
-        set_optional_attr(element, "aria-modal", spec.modal.then_some("true"));
-    }
-    if old.is_none_or(|o| o.live != spec.live) {
-        let live = match spec.live {
-            Some(Live::Polite) => Some("polite"),
-            Some(Live::Assertive) => Some("assertive"),
-            _ => None,
-        };
-        set_optional_attr(element, "aria-live", live);
-    }
-    if old.is_none_or(|o| o.tag != spec.tag) {
-        set_optional_attr(
-            element,
-            "aria-multiline",
-            (spec.tag == DomTag::TextArea).then_some("true"),
-        );
-    }
-    if old.is_none_or(|o| o.required != spec.required) {
-        set_optional_attr(element, "aria-required", spec.required.then_some("true"));
-    }
-    if old.is_none_or(|o| o.invalid != spec.invalid) {
-        let invalid = spec.invalid.map(|inv| match inv {
-            Invalid::True => "true",
-            Invalid::Grammar => "grammar",
-            Invalid::Spelling => "spelling",
-        });
-        set_optional_attr(element, "aria-invalid", invalid);
-    }
-    if old.is_none_or(|o| o.auto_complete != spec.auto_complete) {
-        // Only emitted when the application explicitly sets an AccessKit autocomplete mode.
-        let autocomplete = matches!(spec.tag, DomTag::Input | DomTag::TextArea)
-            .then_some(spec.auto_complete)
-            .flatten();
-        set_optional_attr(element, "aria-autocomplete", autocomplete);
-    }
-    if old.is_none_or(|o| o.error_message != spec.error_message) {
-        let err_id = spec.error_message.map(|id| dom_element_id(bridge_id, id));
-        set_optional_attr(element, "aria-errormessage", err_id.as_deref());
-    }
-    if old.is_none_or(|o| o.described_by != spec.described_by) {
-        if spec.described_by.is_empty() {
-            let _ = element.remove_attribute("aria-describedby");
-        } else {
-            let mut ids = String::new();
-            for (i, id) in spec.described_by.iter().enumerate() {
-                if i > 0 {
-                    ids.push(' ');
-                }
-                let _ = write!(ids, "{}", dom_element_id(bridge_id, *id));
-            }
-            let _ = element.set_attribute("aria-describedby", &ids);
-        }
-    }
-    if old.is_none_or(|o| o.active_descendant != spec.active_descendant) {
-        let active_id = spec
-            .active_descendant
-            .map(|id| dom_element_id(bridge_id, id));
-        set_optional_attr(element, "aria-activedescendant", active_id.as_deref());
-    }
-    if old.is_none_or(|o| o.orientation != spec.orientation) {
-        let orientation = spec.orientation.map(|o| match o {
-            Orientation::Horizontal => "horizontal",
-            Orientation::Vertical => "vertical",
-        });
-        set_optional_attr(element, "aria-orientation", orientation);
-    }
-    if old.is_none_or(|o| o.position_in_set != spec.position_in_set) {
-        let pos = spec
-            .position_in_set
-            .and_then(|p| p.checked_add(1))
-            .map(|p| p.to_string());
-        set_optional_attr(element, "aria-posinset", pos.as_deref());
-    }
-    if old.is_none_or(|o| o.size_of_set != spec.size_of_set) {
-        let size = spec.size_of_set.map(|s| s.to_string());
-        set_optional_attr(element, "aria-setsize", size.as_deref());
-    }
-    if old.is_none_or(|o| o.row_count != spec.row_count) {
-        let count = spec.row_count.map(|c| c.to_string());
-        set_optional_attr(element, "aria-rowcount", count.as_deref());
-    }
-    if old.is_none_or(|o| o.column_count != spec.column_count) {
-        let count = spec.column_count.map(|c| c.to_string());
-        set_optional_attr(element, "aria-colcount", count.as_deref());
-    }
-    if old.is_none_or(|o| o.row_index != spec.row_index) {
-        let idx = spec
-            .row_index
-            .and_then(|r| r.checked_add(1))
-            .map(|r| r.to_string());
-        set_optional_attr(element, "aria-rowindex", idx.as_deref());
-    }
-    if old.is_none_or(|o| o.column_index != spec.column_index) {
-        let idx = spec
-            .column_index
-            .and_then(|c| c.checked_add(1))
-            .map(|c| c.to_string());
-        set_optional_attr(element, "aria-colindex", idx.as_deref());
-    }
-
-    if old.is_none_or(|o| o.input_type != spec.input_type || o.tag != spec.tag) {
-        if let Some(input_type) = spec.input_type {
-            let _ = element.set_attribute("type", input_type);
-        } else if spec.tag == DomTag::Button {
-            let _ = element.set_attribute("type", "button");
-        } else {
-            let _ = element.remove_attribute("type");
-        }
-    }
-
-    if spec.tag == DomTag::Anchor
-        && old.is_none_or(|o| o.tag != spec.tag || o.disabled != spec.disabled || o.url != spec.url)
-    {
-        if spec.disabled {
-            let _ = element.remove_attribute("href");
-        } else {
-            let _ = element.set_attribute("href", safe_href(spec.url.as_deref()));
-        }
-    }
-
-    if old.is_none_or(|o| o.disabled != spec.disabled || o.tag != spec.tag) {
-        if spec.disabled {
-            if matches!(spec.tag, DomTag::Button | DomTag::Input | DomTag::TextArea) {
-                let _ = element.set_attribute("disabled", "");
-            }
-            let _ = element.set_attribute("aria-disabled", "true");
-        } else {
-            let _ = element.remove_attribute("disabled");
-            let _ = element.remove_attribute("aria-disabled");
-        }
-    }
-
-    if old.is_none_or(|o| o.read_only != spec.read_only) {
-        if spec.read_only {
-            let _ = element.set_attribute("readonly", "");
-            let _ = element.set_attribute("aria-readonly", "true");
-        } else {
-            let _ = element.remove_attribute("readonly");
-            let _ = element.remove_attribute("aria-readonly");
-        }
-    }
-
-    if hoisted.is_some() || role_changed || old.is_none_or(|o| o.expanded != spec.expanded) {
-        sync_disclosure_attrs(element, spec, hoisted, bridge_id);
-    }
-
-    if role_changed
-        || old.is_none_or(|o| {
-            o.toggled != spec.toggled || o.tag != spec.tag || o.input_type != spec.input_type
-        })
-    {
-        let toggled_str = spec.toggled.map(|t| match t {
-            Toggled::True => "true",
-            Toggled::False => "false",
-            Toggled::Mixed => "mixed",
-        });
-        if spec.tag == DomTag::Button && matches!(effective_role, None | Some("button")) {
-            let _ = element.remove_attribute("aria-checked");
-            let _ = element.remove_attribute("aria-selected");
-            set_optional_attr(element, "aria-pressed", toggled_str);
-        } else if matches!(
-            effective_role,
-            Some("option" | "tab" | "treeitem" | "gridcell" | "row")
-        ) {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-checked");
-            let selected = spec.toggled.map(|t| match t {
-                Toggled::True => "true",
-                Toggled::False | Toggled::Mixed => "false",
-            });
-            set_optional_attr(element, "aria-selected", selected);
-        } else if matches!(
-            effective_role,
-            Some("checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio")
-        ) || matches!(spec.input_type, Some("checkbox" | "radio"))
-        {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-selected");
-            set_optional_attr(element, "aria-checked", toggled_str);
-        } else {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-checked");
-            let _ = element.remove_attribute("aria-selected");
-        }
-    }
-
-    if old.is_none_or(|o| {
-        o.focusable != spec.focusable || o.disabled != spec.disabled || o.tag != spec.tag
-    }) {
-        if spec.focusable && !spec.disabled && !natively_focusable(spec.tag) {
-            let _ = element.set_attribute("tabindex", "0");
-        } else {
-            let _ = element.remove_attribute("tabindex");
-        }
-    }
-
-    if role_changed
-        || old.is_none_or(|o| {
-            o.input_type != spec.input_type
-                || o.numeric_min != spec.numeric_min
-                || o.numeric_max != spec.numeric_max
-                || o.numeric_value != spec.numeric_value
-        })
-    {
-        set_optional_attr(
-            element,
-            "aria-valuemin",
-            supports_range_aria
-                .then(|| spec.numeric_min.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-        set_optional_attr(
-            element,
-            "aria-valuemax",
-            supports_range_aria
-                .then(|| spec.numeric_max.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-        set_optional_attr(
-            element,
-            "aria-valuenow",
-            supports_range_aria
-                .then(|| spec.numeric_value.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-    }
-
-    // `disabled` / `readonly` are reflected attributes, already written above.
+    // Live DOM state that is not a plain attribute.
     if let Some(input_el) = element.dyn_ref::<HtmlInputElement>() {
         if old.is_none_or(|o| o.toggled != spec.toggled) {
             sync_checked(input_el, spec.toggled);
         }
-        if spec.input_type == Some("range") || spec.aria_role == Some("spinbutton") {
-            if old.is_none_or(|o| o.numeric_step != spec.numeric_step) {
-                let step_str = spec
-                    .numeric_step
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| String::from("any"));
-                input_el.set_step(&step_str);
-            }
-            if old.is_none_or(|o| o.numeric_min != spec.numeric_min) {
-                set_optional_attr(
-                    element,
-                    "min",
-                    spec.numeric_min.map(|v| v.to_string()).as_deref(),
-                );
-            }
-            if old.is_none_or(|o| o.numeric_max != spec.numeric_max) {
-                set_optional_attr(
-                    element,
-                    "max",
-                    spec.numeric_max.map(|v| v.to_string()).as_deref(),
-                );
-            }
+        if is_stepper(spec) {
             if let Some(val) = spec.numeric_value {
                 let s = val.to_string();
                 if input_el.value() != s {
@@ -2764,36 +2405,13 @@ fn apply_dom_attributes(
         if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if (matches!(
-        spec.tag,
-        DomTag::Span | DomTag::Heading | DomTag::Anchor | DomTag::ListItem
-    ) || (spec.tag == DomTag::Button && effective_role == Some("combobox"))
-        || (spec.tag == DomTag::Div
-            && matches!(
-                effective_role,
-                Some(
-                    "option"
-                        | "listitem"
-                        | "treeitem"
-                        | "cell"
-                        | "gridcell"
-                        | "columnheader"
-                        | "rowheader"
-                        | "tooltip"
-                )
-            )))
+    } else if let Some(text) = text_content(spec)
         // `set_text_content` would detach mirrored child elements, and `set_children`
         // only re-inserts them when the child list itself changes.
         && element.first_element_child().is_none()
+        && element.text_content().as_deref() != Some(text)
     {
-        let text = spec
-            .value
-            .as_deref()
-            .or(spec.label.as_deref())
-            .unwrap_or("");
-        if element.text_content().as_deref() != Some(text) {
-            element.set_text_content(Some(text));
-        }
+        element.set_text_content(Some(text));
     }
 }
 
@@ -2832,13 +2450,6 @@ fn apply_bounds(
         let _ = style.remove_property("width");
         let _ = style.remove_property("height");
     }
-}
-
-fn natively_focusable(tag: DomTag) -> bool {
-    matches!(
-        tag,
-        DomTag::Button | DomTag::Input | DomTag::TextArea | DomTag::Anchor
-    )
 }
 
 fn set_optional_attr(element: &Element, name: &str, value: Option<&str>) {
@@ -2906,6 +2517,7 @@ fn push_events(
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
     use super::*;
+    use crate::attrs::accessible_name;
     use egui::accesskit::NodeId;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -3129,53 +2741,6 @@ mod tests {
             password_diff_utf16("***", "***x", Some(0)),
             (3, 3, "x".to_owned())
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn safe_href_allows_listed_schemes_and_never_panics_on_non_ascii() {
-        assert_eq!(
-            safe_href(Some("HTTPS://example.com")),
-            "HTTPS://example.com"
-        );
-        assert_eq!(safe_href(Some("mailto:a@b.c")), "mailto:a@b.c");
-        assert_eq!(safe_href(Some("#top")), "#top");
-        assert_eq!(safe_href(Some("javascript:alert(1)")), "#");
-        assert_eq!(safe_href(None), "#");
-        // Byte 7 / 8 falls inside a 3-byte char; `&u[..8]` used to panic here.
-        assert_eq!(safe_href(Some("日本語のページ")), "#");
-
-        // Random strings: never panics, and only ever passes an allowed scheme through.
-        let pieces = [
-            "https://",
-            "HTTP://",
-            "mailto:",
-            "#",
-            "javascript:",
-            "日",
-            "é",
-            "😀",
-            "a",
-            ":",
-        ];
-        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
-        for _ in 0..20_000 {
-            let mut url = String::new();
-            for _ in 0..(seed % 5) {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                url.push_str(pieces[(seed % pieces.len() as u64) as usize]);
-            }
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let out = safe_href(Some(&url));
-            let lower = url.to_ascii_lowercase();
-            let allowed = ["https://", "http://", "mailto:", "#"]
-                .iter()
-                .any(|s| lower.starts_with(s));
-            assert_eq!(out, if allowed { url.as_str() } else { "#" }, "{url:?}");
-        }
     }
 
     #[wasm_bindgen_test]
