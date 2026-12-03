@@ -25,6 +25,8 @@ The crate versions mirror `egui`'s minor version:
 - Password fields no longer expose three mask glyphs per character. The DOM mask is now ASCII `*`, which Chromium exposes as one glyph per character.
 - `aria-autocomplete` is no longer emitted by default. It is mirrored only when the application sets `Node::set_auto_complete`.
 - Links whose URL has a multi-byte character near the start (for example `日本語のページ`) no longer panic the wasm module while the `href` scheme is checked.
+- Replacing one emoji with another in a password field no longer inserts U+FFFD. Emoji that share a UTF-16 high surrogate made the password diff split a surrogate pair.
+- A node whose role changes to or from `TextRun` under the same id now gains or loses its DOM element. Before, the element stayed behind (to `TextRun`) or was never attached (from `TextRun`).
 - Typing or deleting a `*` in the middle of a password field now edits at the caret. Before, it was applied at the end of the password, because a run of `*` masks gave no position.
 - A mirrored checkbox or radio button whose state egui keeps after a click (for example an indeterminate checkbox) now returns to egui's state. Before, it kept the browser's toggled `checked` value.
 - Updating a list item, heading, link, label or text-bearing cell that has mirrored child elements no longer detaches those children from the DOM.
