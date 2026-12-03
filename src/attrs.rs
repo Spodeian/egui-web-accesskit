@@ -144,6 +144,62 @@ pub(crate) fn text_content(spec: &DomNodeSpec) -> Option<&str> {
     })
 }
 
+/// How a mirrored element is operated, stamped on it as `data-ak-kind` so DOM event listeners
+/// can classify an event without reaching into the bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteractionKind {
+    None,
+    Click,
+    Text,
+    Numeric { unstepped: bool },
+}
+
+impl InteractionKind {
+    pub(crate) fn from_spec(spec: &DomNodeSpec) -> Self {
+        if spec.disabled {
+            return Self::None;
+        }
+        match spec.tag {
+            DomTag::Input => match spec.input_type {
+                Some("checkbox" | "radio") => Self::Click,
+                Some("range") => Self::Numeric {
+                    unstepped: spec.numeric_step.is_none(),
+                },
+                Some("number") if spec.aria_role == Some("spinbutton") => Self::Numeric {
+                    unstepped: spec.numeric_step.is_none(),
+                },
+                _ => Self::Text,
+            },
+            DomTag::TextArea => Self::Text,
+            DomTag::Button | DomTag::Anchor => Self::Click,
+            _ if spec.clickable => Self::Click,
+            _ => Self::None,
+        }
+    }
+
+    /// The `data-ak-kind` value.
+    pub(crate) fn attr(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Click => Some("click"),
+            Self::Text => Some("text"),
+            Self::Numeric { unstepped: false } => Some("numeric"),
+            Self::Numeric { unstepped: true } => Some("numeric-any"),
+        }
+    }
+
+    /// Reads back a `data-ak-kind` value.
+    pub(crate) fn from_attr(value: Option<&str>) -> Self {
+        match value {
+            Some("click") => Self::Click,
+            Some("text") => Self::Text,
+            Some("numeric") => Self::Numeric { unstepped: false },
+            Some("numeric-any") => Self::Numeric { unstepped: true },
+            _ => Self::None,
+        }
+    }
+}
+
 /// Whether the node is an `<input>` whose numeric value, `min`, `max` and `step` are mirrored.
 pub(crate) fn is_stepper(spec: &DomNodeSpec) -> bool {
     spec.input_type == Some("range") || spec.aria_role == Some("spinbutton")
@@ -318,6 +374,10 @@ pub(crate) fn dom_attributes(
                 spec.numeric_step
                     .map_or_else(|| "any".to_owned(), |s| s.to_string())
             }),
+        ),
+        (
+            "data-ak-kind",
+            InteractionKind::from_spec(spec).attr().map(str::to_owned),
         ),
     ]
 }
@@ -522,6 +582,25 @@ mod tests {
         for name in ["min", "max", "step"] {
             assert!(changes.contains(&(name, None)), "{name} must be removed");
         }
+    }
+
+    #[test]
+    fn interaction_kind_round_trips_through_its_attribute() {
+        for kind in [
+            InteractionKind::None,
+            InteractionKind::Click,
+            InteractionKind::Text,
+            InteractionKind::Numeric { unstepped: false },
+            InteractionKind::Numeric { unstepped: true },
+        ] {
+            assert_eq!(InteractionKind::from_attr(kind.attr()), kind);
+        }
+        let mut disabled = spec(DomTag::Button, None);
+        disabled.disabled = true;
+        assert_eq!(
+            get(&dom_attributes(&disabled, None, 1), "data-ak-kind"),
+            None
+        );
     }
 
     /// Diff-applying a random sequence of specs must leave the element exactly as writing the
