@@ -58,6 +58,7 @@ npx playwright test --project=chrome --headed
 - Real pointer clicks through the transparent overlay (`Increment counter`, `Enable notifications`), and keyboard `Space` on checkboxes and comboboxes.
 - Dialog focus: keyboard Enter/Space opens it with focus inside, Tab/Shift+Tab wrap across all three dialog controls, Escape restores focus to the opener, Cancel/Confirm results reach the app, and a pointer-opened dialog leaves DOM focus on the canvas.
 - Mirror geometry after a viewport resize (overlay matches the canvas rectangle).
+- Incremental DOM updates match a fresh build (`/?fuzz=1`): one page steps through random UI changes and its mirror must equal a page loaded straight at each checkpoint. Set `FUZZ_CHECKPOINTS=15,30,...,450` for a longer run.
 - Controls inside an `egui::Window` (`/?window=1`) are mirrored at their real position: a real mouse click at the mirrored button's centre reaches egui.
 - `WebAccessKitPlugin::teardown` (`/?teardown=1`): the mirror is removed and not re-mounted, with no errors.
 - Every test fails on any `pageerror` or `console.error`, so wasm panics and logged errors can't pass silently.
