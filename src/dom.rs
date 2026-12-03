@@ -2399,13 +2399,24 @@ fn apply_dom_attributes(
         if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if let Some(text) = text_content(spec)
+    } else if let Some(text) = text_content(spec) {
         // `set_text_content` would detach mirrored child elements, and `set_children`
         // only re-inserts them when the child list itself changes.
-        && element.first_element_child().is_none()
-        && element.text_content().as_deref() != Some(text)
-    {
-        element.set_text_content(Some(text));
+        if element.first_element_child().is_none()
+            && element.text_content().as_deref() != Some(text)
+        {
+            element.set_text_content(Some(text));
+        }
+    } else if old.and_then(text_content).is_some() {
+        // No longer text-bearing (a combobox turned plain button keeps its tag): drop the old
+        // text, which nothing else would overwrite.
+        let mut child = element.first_child();
+        while let Some(node) = child {
+            child = node.next_sibling();
+            if node.node_type() == web_sys::Node::TEXT_NODE {
+                let _ = element.remove_child(&node);
+            }
+        }
     }
 }
 
