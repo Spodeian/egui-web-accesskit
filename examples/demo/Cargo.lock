@@ -791,6 +791,7 @@ version = "0.35.4"
 dependencies = [
  "accesskit_consumer 0.36.0",
  "egui",
+ "js-sys",
  "wasm-bindgen",
  "web-sys",
 ]
