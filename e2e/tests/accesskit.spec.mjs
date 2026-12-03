@@ -4,7 +4,15 @@ import { expect, test } from "@playwright/test";
 /** Clicks an element with a real mouse press at its centre, as a sighted user would. */
 async function clickWithMouse(page, locator) {
   await locator.scrollIntoViewIfNeeded();
-  const box = await locator.boundingBox();
+  // egui lays out new windows over a few frames, so wait until the box stops moving.
+  let box = await locator.boundingBox();
+  for (let i = 0; i < 20; i++) {
+    await locator.page().evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+    const next = await locator.boundingBox();
+    const same = box && next && ["x", "y", "width", "height"].every((k) => box[k] === next[k]);
+    box = next;
+    if (same) break;
+  }
   if (!box) throw new Error("element has no bounding box to click");
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
 }
