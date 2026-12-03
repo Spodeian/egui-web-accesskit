@@ -455,6 +455,8 @@ struct MoveState {
     /// The ratio the canvas had when the observer was armed (below 1 when an ancestor clips it).
     threshold: Cell<f64>,
     first: Cell<bool>,
+    /// The canvas's bounding rect when the observer was armed.
+    armed_rect: Cell<Option<(f64, f64, f64, f64)>>,
 }
 
 impl Drop for MoveObserver {
@@ -729,6 +731,7 @@ impl WebDomBridge {
                 current: RefCell::new(None),
                 threshold: Cell::new(1.0),
                 first: Cell::new(true),
+                armed_rect: Cell::new(None),
             });
             let callback_state = Rc::clone(&state);
             let dirty = Rc::clone(&self.viewport_dirty);
@@ -749,7 +752,7 @@ impl WebDomBridge {
                     };
                     let ratio = entry.intersection_ratio();
                     let first = state.first.replace(false);
-                    if (ratio - state.threshold.get()).abs() < 1e-6 {
+                    if (ratio - state.threshold.get()).abs() < 1e-5 {
                         return;
                     }
                     if first {
@@ -1452,6 +1455,7 @@ impl WebDomBridge {
             && self.last_dpr == dpr
             && self.last_buf_size == buf_size
             && self.last_scale.is_some()
+            && !self.clipped_canvas_moved()
         {
             return;
         }
@@ -1569,6 +1573,20 @@ impl WebDomBridge {
         }
     }
 
+    /// While an ancestor clips the canvas the move observer has blind spots: a move back toward
+    /// the hidden side can leave the visible ratio unchanged. Compare the rect on each update
+    /// then. shortcut: such a move while egui is idle is caught at the next update only.
+    fn clipped_canvas_moved(&self) -> bool {
+        let (Some(mo), Some(canvas)) = (&self.move_observer, &self.canvas) else {
+            return false;
+        };
+        if mo.state.threshold.get() >= 1.0 {
+            return false;
+        }
+        let r = canvas.get_bounding_client_rect();
+        mo.state.armed_rect.get() != Some((r.left(), r.top(), r.width(), r.height()))
+    }
+
     fn arm_move_observer(&self, canvas: &Element, rect: &web_sys::DomRect) {
         let Some(mo) = &self.move_observer else {
             return;
@@ -1595,7 +1613,18 @@ impl WebDomBridge {
         );
         let init = IntersectionObserverInit::new();
         init.set_root_margin(&margin);
-        init.set_threshold_f64(mo.state.threshold.get().clamp(f64::MIN_POSITIVE, 1.0));
+        // Just under a clipped ratio, so a browser that computes the ratio fractionally lower
+        // still starts above the threshold and fires when a move lowers it.
+        let expected = mo.state.threshold.get().clamp(f64::MIN_POSITIVE, 1.0);
+        let threshold = if expected < 1.0 {
+            (expected - 1e-4).max(f64::MIN_POSITIVE)
+        } else {
+            1.0
+        };
+        init.set_threshold_f64(threshold);
+        mo.state
+            .armed_rect
+            .set(Some((rect.left(), rect.top(), rect.width(), rect.height())));
         // The document's own viewport, so the margin also applies inside an iframe.
         let _ = js_sys::Reflect::set(&init, &"root".into(), &self.document);
         if let Ok(observer) =
