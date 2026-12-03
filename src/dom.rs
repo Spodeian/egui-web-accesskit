@@ -2160,7 +2160,14 @@ fn password_diff_utf16(old: &str, new: &str, caret: Option<usize>) -> (usize, us
     while prefix < prefix_limit && old_u16[prefix] == new_u16[prefix] {
         prefix += 1;
     }
-    let suffix = caret_suffix.unwrap_or_else(|| {
+    // Never end the shared prefix or suffix inside a surrogate pair: emoji that share a high
+    // surrogate (e.g. U+1F600 and U+1F601) would otherwise leave a lone half to insert.
+    let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
+    let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
+    if prefix > 0 && is_high(new_u16[prefix - 1]) {
+        prefix -= 1;
+    }
+    let mut suffix = caret_suffix.unwrap_or_else(|| {
         let mut suffix = 0;
         while prefix + suffix < min_len
             && old_u16[old_u16.len() - 1 - suffix] == new_u16[new_u16.len() - 1 - suffix]
@@ -2169,6 +2176,9 @@ fn password_diff_utf16(old: &str, new: &str, caret: Option<usize>) -> (usize, us
         }
         suffix
     });
+    if suffix > 0 && is_low(new_u16[new_u16.len() - suffix]) {
+        suffix -= 1;
+    }
     let inserted = String::from_utf16_lossy(&new_u16[prefix..new_u16.len() - suffix]);
     (prefix, old_u16.len() - suffix, inserted)
 }
@@ -2834,6 +2844,55 @@ mod tests {
         );
     }
 
+    /// Applying the reported edit to `old` must give back `new`, for any values and caret.
+    #[wasm_bindgen_test]
+    fn password_diff_edit_always_reproduces_the_new_value() {
+        let alphabet = [
+            '*',
+            '*',
+            '*',
+            'a',
+            'b',
+            '\u{2022}',
+            '\u{1F600}',
+            '\u{1F601}',
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let word = |next: &mut dyn FnMut(usize) -> usize| -> String {
+                let len = next(7);
+                (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+            };
+            let old = word(&mut next);
+            let new = word(&mut next);
+            let new_len = new.encode_utf16().count();
+            let caret = match next(3) {
+                0 => None,
+                _ => Some(next(new_len + 2)),
+            };
+            let (start, end, inserted) = password_diff_utf16(&old, &new, caret);
+            let old_u16: Vec<u16> = old.encode_utf16().collect();
+            assert!(
+                start <= end && end <= old_u16.len(),
+                "{old:?} -> {new:?} @ {caret:?}"
+            );
+            let mut rebuilt = old_u16[..start].to_vec();
+            rebuilt.extend(inserted.encode_utf16());
+            rebuilt.extend_from_slice(&old_u16[end..]);
+            assert_eq!(
+                String::from_utf16(&rebuilt).ok().as_deref(),
+                Some(new.as_str()),
+                "{old:?} -> {new:?} @ {caret:?} gave ({start}, {end}, {inserted:?})"
+            );
+        }
+    }
+
     #[wasm_bindgen_test]
     fn password_diff_uses_the_caret_to_place_edits_inside_mask_runs() {
         // `*` typed after the first character: without the caret this reads as an append.
@@ -2865,6 +2924,39 @@ mod tests {
         assert_eq!(safe_href(None), "#");
         // Byte 7 / 8 falls inside a 3-byte char; `&u[..8]` used to panic here.
         assert_eq!(safe_href(Some("日本語のページ")), "#");
+
+        // Random strings: never panics, and only ever passes an allowed scheme through.
+        let pieces = [
+            "https://",
+            "HTTP://",
+            "mailto:",
+            "#",
+            "javascript:",
+            "日",
+            "é",
+            "😀",
+            "a",
+            ":",
+        ];
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..20_000 {
+            let mut url = String::new();
+            for _ in 0..(seed % 5) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                url.push_str(pieces[(seed % pieces.len() as u64) as usize]);
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let out = safe_href(Some(&url));
+            let lower = url.to_ascii_lowercase();
+            let allowed = ["https://", "http://", "mailto:", "#"]
+                .iter()
+                .any(|s| lower.starts_with(s));
+            assert_eq!(out, if allowed { url.as_str() } else { "#" }, "{url:?}");
+        }
     }
 
     #[wasm_bindgen_test]
