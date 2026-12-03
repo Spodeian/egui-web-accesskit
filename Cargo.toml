@@ -43,6 +43,8 @@ web-sys = { version = "0.3", features = [
     "IntersectionObserverEntry",
     "IntersectionObserverInit",
     "KeyboardEvent",
+    "MutationObserver",
+    "MutationObserverInit",
     "Node",
     "NodeList",
     "ResizeObserver",

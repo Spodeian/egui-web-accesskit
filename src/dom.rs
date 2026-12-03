@@ -430,12 +430,16 @@ impl Drop for AttachedListener {
 
 struct ActiveResizeObserver {
     observers: Vec<ResizeObserver>,
+    style_observer: Option<web_sys::MutationObserver>,
     _closure: Closure<dyn FnMut()>,
 }
 
 impl Drop for ActiveResizeObserver {
     fn drop(&mut self) {
         for observer in &self.observers {
+            observer.disconnect();
+        }
+        if let Some(observer) = &self.style_observer {
             observer.disconnect();
         }
     }
@@ -513,6 +517,9 @@ pub(crate) struct WebDomBridge {
     last_buf_size: (u32, u32),
     last_canvas_rect: Option<(f64, f64, f64, f64)>,
     last_scale: Option<(f64, f64)>,
+    /// The overlay's `left`, `top` and transform scale as last written, after correcting for
+    /// an ancestor's zoom, transform or containing block.
+    overlay_written: Option<[f64; 4]>,
     bounds_buf: String,
 }
 
@@ -643,6 +650,7 @@ impl WebDomBridge {
             last_buf_size: (0, 0),
             last_canvas_rect: None,
             last_scale: None,
+            overlay_written: None,
             bounds_buf: String::with_capacity(32),
         };
         if bridge.activated {
@@ -721,8 +729,22 @@ impl WebDomBridge {
                     border.observe_with_options(canvas, &options);
                     observers.push(border);
                 }
+                // Moving padding or border from one side to the other moves the content box
+                // without resizing or moving either box. shortcut: catches changes to the
+                // canvas's own `style` or `class` only, not an ancestor rule that does the same.
+                let style_observer =
+                    web_sys::MutationObserver::new(closure.as_ref().unchecked_ref())
+                        .ok()
+                        .filter(|observer| {
+                            let options = web_sys::MutationObserverInit::new();
+                            options.set_attributes(true);
+                            let filter = js_sys::Array::of2(&"style".into(), &"class".into());
+                            options.set_attribute_filter(&filter);
+                            observer.observe_with_options(canvas, &options).is_ok()
+                        });
                 self.resize_observer = Some(ActiveResizeObserver {
                     observers,
+                    style_observer,
                     _closure: closure,
                 });
             }
@@ -1535,25 +1557,12 @@ impl WebDomBridge {
             let next_rect = (origin_x, origin_y, content_w / scale_x, content_h / scale_y);
             if prev != Some(next_rect) {
                 self.last_canvas_rect = Some(next_rect);
-                if prev.is_none_or(|p| p.0 != next_rect.0 || p.1 != next_rect.1) {
-                    let _ = set_px(&style, &mut self.bounds_buf, "left", next_rect.0);
-                    let _ = set_px(&style, &mut self.bounds_buf, "top", next_rect.1);
-                    // A transformed, filtered or contained ancestor is the containing block of
-                    // a fixed element, so check where the overlay landed and shift it by the
-                    // difference. shortcut: assumes that ancestor is not itself scaled; eframe's
-                    // own pointer mapping is off in that case too.
-                    let placed = self.container.get_bounding_client_rect();
-                    let (dx, dy) = (next_rect.0 - placed.left(), next_rect.1 - placed.top());
-                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                        let _ = set_px(&style, &mut self.bounds_buf, "left", next_rect.0 + dx);
-                        let _ = set_px(&style, &mut self.bounds_buf, "top", next_rect.1 + dy);
-                    }
-                }
                 if prev.is_none_or(|p| p.2 != next_rect.2 || p.3 != next_rect.3) {
                     let _ = set_px(&style, &mut self.bounds_buf, "width", next_rect.2);
                     let _ = set_px(&style, &mut self.bounds_buf, "height", next_rect.3);
                 }
             }
+            self.place_overlay(&style, next_rect, (scale_x, scale_y));
             (scale_x, scale_y)
         } else {
             (1.0 / dpr, 1.0 / dpr)
@@ -1565,12 +1574,90 @@ impl WebDomBridge {
                 // Fill the viewport: its size in physical pixels, scaled back by the transform.
                 let _ = style.set_property("width", &format!("{}%", 100.0 / next_scale.0));
                 let _ = style.set_property("height", &format!("{}%", 100.0 / next_scale.1));
+                let _ = style.set_property(
+                    "transform",
+                    &format!("scale({}, {})", next_scale.0, next_scale.1),
+                );
             }
-            let _ = style.set_property(
-                "transform",
-                &format!("scale({}, {})", next_scale.0, next_scale.1),
-            );
         }
+    }
+
+    /// Puts the overlay's on-screen box at `(left, top)` with its CSS size `(width, height)`
+    /// scaled by `scale`. An ancestor's CSS `zoom` or scaling transform multiplies the overlay's
+    /// own `left`, `top` and transform, and a transformed, filtered or contained ancestor
+    /// becomes its containing block, so measure where it landed and solve for both.
+    fn place_overlay(
+        &mut self,
+        style: &web_sys::CssStyleDeclaration,
+        (left, top, width, height): (f64, f64, f64, f64),
+        (scale_x, scale_y): (f64, f64),
+    ) {
+        let written = match self.overlay_written {
+            Some(w) => w,
+            None => {
+                let first = [left, top, scale_x, scale_y];
+                self.write_overlay_placement(style, None, first);
+                first
+            }
+        };
+        let [lx, ly, tx, ty] = written;
+        let placed = self.container.get_bounding_client_rect();
+        let factor = |on_screen: f64, css: f64| {
+            let f = on_screen / css;
+            if css > 0.0 && on_screen > 0.0 && f.is_finite() {
+                f
+            } else {
+                1.0
+            }
+        };
+        let ex = factor(placed.width(), width * tx);
+        let ey = factor(placed.height(), height * ty);
+        // The containing block's origin on screen, then the values that land on target.
+        let (cb_x, cb_y) = (placed.left() - ex * lx, placed.top() - ey * ly);
+        let next = [
+            (left - cb_x) / ex,
+            (top - cb_y) / ey,
+            scale_x / ex,
+            scale_y / ey,
+        ];
+        self.write_overlay_placement(style, Some(written), next);
+    }
+
+    fn write_overlay_placement(
+        &mut self,
+        style: &web_sys::CssStyleDeclaration,
+        old: Option<[f64; 4]>,
+        next: [f64; 4],
+    ) {
+        let changed =
+            |i: usize| old.is_none_or(|o| (o[i] - next[i]).abs() > 1e-4 * o[i].abs().max(1.0));
+        if changed(0) {
+            let _ = set_px(style, &mut self.bounds_buf, "left", next[0]);
+        }
+        if changed(1) {
+            let _ = set_px(style, &mut self.bounds_buf, "top", next[1]);
+        }
+        if changed(2) || changed(3) {
+            let _ = style.set_property("transform", &format!("scale({}, {})", next[2], next[3]));
+        }
+        self.overlay_written = Some(match old {
+            // Keep what is really written for values that did not change enough to rewrite.
+            Some(o) => [
+                if changed(0) { next[0] } else { o[0] },
+                if changed(1) { next[1] } else { o[1] },
+                if changed(2) || changed(3) {
+                    next[2]
+                } else {
+                    o[2]
+                },
+                if changed(2) || changed(3) {
+                    next[3]
+                } else {
+                    o[3]
+                },
+            ],
+            None => next,
+        });
     }
 
     /// While an ancestor clips the canvas the move observer has blind spots: a move back toward
