@@ -878,74 +878,80 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
-  test("random host layout changes keep the overlay on the canvas content box", async ({
-    page,
-  }) => {
-    // Padding, border, margin, box-sizing, an ancestor transform and viewport size changes in
-    // random order. After each, with one egui frame, the overlay must cover the content box.
-    test.setTimeout(120000);
-    const errors = [];
-    collectErrors(page, errors);
-    await page.goto("/");
-    const overlay = page.locator('[data-egui-accesskit="true"]');
-    await expect(overlay.getByRole("button", { name: "Increment counter" })).toBeAttached({
-      timeout: 15000,
-    });
-    let seed = Number(process.env.FUZZ_SEED ?? 12345);
-    const rnd = (n) => {
-      seed = (seed * 1103515245 + 12345) % 2147483648;
-      return seed % n;
-    };
-    const px = () => `${rnd(5) * 7}px`;
-    const ops = [
-      () => ["canvas", "padding", `${px()} ${px()} ${px()} ${px()}`],
-      () => ["canvas", "border", rnd(2) ? `${rnd(4) * 3}px solid red` : "0"],
-      () => ["canvas", "margin", `${px()} 0 0 ${px()}`],
-      () => ["canvas", "boxSizing", rnd(2) ? "border-box" : "content-box"],
-      () => ["body", "transform", rnd(2) ? "translate(0)" : "none"],
-      () => ["body", "margin", `${px()} 0 0 ${px()}`],
-      () => ["viewport", "", [900 + rnd(4) * 60, 600 + rnd(4) * 40]],
-    ];
-    const mismatch = () =>
-      page.evaluate(() => {
-        const canvas = document.getElementById("the_canvas_id");
-        const style = getComputedStyle(canvas);
-        const px = (name) => parseFloat(style[name]) || 0;
-        const r = canvas.getBoundingClientRect();
-        const want = [
-          r.left + px("borderLeftWidth") + px("paddingLeft"),
-          r.top + px("borderTopWidth") + px("paddingTop"),
-          canvas.clientWidth - px("paddingLeft") - px("paddingRight"),
-          canvas.clientHeight - px("paddingTop") - px("paddingBottom"),
-        ];
-        const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
-        const got = [o.left, o.top, o.width, o.height];
-        return got.every((g, i) => Math.abs(g - want[i]) < 1.01)
-          ? ""
-          : `want ${want.map(Math.round)} got ${got.map(Math.round)}`;
+  for (const dpr of [1, 2]) {
+    test(`random host layout changes keep the overlay on the canvas content box (DPR ${dpr})`, async ({
+      browser,
+    }) => {
+      // Padding, border, margin, box-sizing, an ancestor transform and viewport size changes in
+      // random order. After each, with one egui frame, the overlay must cover the content box.
+      test.setTimeout(120000);
+      const context = await browser.newContext({ deviceScaleFactor: dpr });
+      const page = await context.newPage();
+      const errors = [];
+      collectErrors(page, errors);
+      await page.goto("/");
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      await expect(overlay.getByRole("button", { name: "Increment counter" })).toBeAttached({
+        timeout: 15000,
       });
-    for (let step = 0; step < 40; step++) {
-      const [target, prop, value] = ops[rnd(ops.length)]();
-      if (target === "viewport") {
-        await page.setViewportSize({ width: value[0], height: value[1] });
-      } else {
-        await page.evaluate(
-          ([target, prop, value]) => {
-            const el = target === "body" ? document.body : document.getElementById("the_canvas_id");
-            el.style[prop] = value;
-          },
-          [target, prop, value]
-        );
+      let seed = Number(process.env.FUZZ_SEED ?? 12345);
+      const rnd = (n) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+      };
+      const px = () => `${rnd(5) * 7}px`;
+      const ops = [
+        () => ["canvas", "padding", `${px()} ${px()} ${px()} ${px()}`],
+        () => ["canvas", "border", rnd(2) ? `${rnd(4) * 3}px solid red` : "0"],
+        () => ["canvas", "margin", `${px()} 0 0 ${px()}`],
+        () => ["canvas", "boxSizing", rnd(2) ? "border-box" : "content-box"],
+        () => ["body", "transform", rnd(2) ? "translate(0)" : "none"],
+        () => ["body", "margin", `${px()} 0 0 ${px()}`],
+        () => ["viewport", "", [900 + rnd(4) * 60, 600 + rnd(4) * 40]],
+      ];
+      const mismatch = () =>
+        page.evaluate(() => {
+          const canvas = document.getElementById("the_canvas_id");
+          const style = getComputedStyle(canvas);
+          const px = (name) => parseFloat(style[name]) || 0;
+          const r = canvas.getBoundingClientRect();
+          const want = [
+            r.left + px("borderLeftWidth") + px("paddingLeft"),
+            r.top + px("borderTopWidth") + px("paddingTop"),
+            canvas.clientWidth - px("paddingLeft") - px("paddingRight"),
+            canvas.clientHeight - px("paddingTop") - px("paddingBottom"),
+          ];
+          const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
+          const got = [o.left, o.top, o.width, o.height];
+          return got.every((g, i) => Math.abs(g - want[i]) < 1.01)
+            ? ""
+            : `want ${want.map(Math.round)} got ${got.map(Math.round)}`;
+        });
+      for (let step = 0; step < 40; step++) {
+        const [target, prop, value] = ops[rnd(ops.length)]();
+        if (target === "viewport") {
+          await page.setViewportSize({ width: value[0], height: value[1] });
+        } else {
+          await page.evaluate(
+            ([target, prop, value]) => {
+              const el =
+                target === "body" ? document.body : document.getElementById("the_canvas_id");
+              el.style[prop] = value;
+            },
+            [target, prop, value]
+          );
+        }
+        // A clipped canvas can move without changing what the IntersectionObserver sees; the
+        // bridge then catches the move on egui's next frame, which a pointer move requests.
+        await page.mouse.move(300 + rnd(200), 300 + rnd(100));
+        await expect
+          .poll(mismatch, { message: `step ${step}: ${target}.${prop} = ${value}` })
+          .toBe("");
       }
-      // A clipped canvas can move without changing what the IntersectionObserver sees; the
-      // bridge then catches the move on egui's next frame, which a pointer move requests.
-      await page.mouse.move(300 + rnd(200), 300 + rnd(100));
-      await expect
-        .poll(mismatch, { message: `step ${step}: ${target}.${prop} = ${value}` })
-        .toBe("");
-    }
-    expect(errors).toEqual([]);
-  });
+      expect(errors).toEqual([]);
+      await context.close();
+    });
+  }
 
   test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
     const errors = [];
