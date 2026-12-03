@@ -308,7 +308,9 @@ pub fn map_node(node: &Node<'_>) -> DomNodeSpec {
         clickable: node.is_clickable(&|_| FilterResult::Include),
         disabled: node.is_disabled(),
         read_only: data.is_read_only(),
-        focusable: node.is_focusable(&|_| FilterResult::Include),
+        // AccessKit counts the focused node as focusable, and egui focuses the root when no
+        // widget has focus; that would make the root a nameless Tab stop.
+        focusable: !node.is_root() && node.is_focusable(&|_| FilterResult::Include),
         heading_level: node.level(),
         modal: node.is_modal(),
         live: data.live().filter(|l| *l != Live::Off),
@@ -1123,6 +1125,22 @@ mod tests {
                 _ => None,
             })
             .expect("expected matching DomOp::Upsert")
+    }
+
+    #[test]
+    fn root_is_not_focusable_while_egui_reports_it_focused() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ui.button("OK");
+        });
+        let update = output.platform_output.accesskit_update.take().unwrap();
+        let root = update.tree.as_ref().unwrap().root;
+        assert_eq!(update.focus, root, "nothing focused: egui reports the root");
+
+        let ops = TreeBridge::new().apply_update(update);
+        assert!(!find_upsert(&ops, |s| s.id == root).focusable);
+        assert!(find_upsert(&ops, |s| s.label.as_deref() == Some("OK")).focusable);
     }
 
     #[test]
