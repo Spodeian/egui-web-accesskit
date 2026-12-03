@@ -247,6 +247,13 @@ impl eframe::App for DemoApp {
                             .labelled_by(label.id);
                         ui.label(format!("Secret length: {}", self.secret.chars().count()));
                     });
+                    // Position-sensitive, so tests can tell where an edit landed without the
+                    // demo revealing the password.
+                    let checksum: u64 = (1u64..)
+                        .zip(self.secret.chars())
+                        .map(|(i, c)| i * u64::from(c))
+                        .sum();
+                    ui.label(format!("Secret checksum: {checksum}"));
                 });
 
                 egui::ScrollArea::vertical()

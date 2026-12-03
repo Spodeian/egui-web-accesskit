@@ -76,6 +76,27 @@ impl PendingDomEvent {
 }
 
 pub(crate) type ActionQueue = Arc<Mutex<Vec<PendingDomEvent>>>;
+
+/// A password field's DOM state just before an edit, used to forward that edit to egui.
+#[derive(Clone, Default)]
+struct PasswordBefore {
+    /// The (masked) DOM value.
+    value: String,
+    /// The DOM selection `(start, end)` in UTF-16 units, captured on `beforeinput`.
+    selection: Option<(usize, usize)>,
+    /// `beforeinput`'s `data` for insertions, used to cross-check the inserted text.
+    data: Option<String>,
+}
+
+impl PasswordBefore {
+    /// A baseline value with no edit in progress.
+    fn value(value: String) -> Self {
+        Self {
+            value,
+            ..Self::default()
+        }
+    }
+}
 type RepaintWakeup = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 type ActivateCallback = Box<dyn FnMut()>;
 
@@ -431,7 +452,7 @@ pub(crate) struct WebDomBridge {
     /// Elements given a temporary `tabindex="-1"` so a dialog or the root region can hold focus.
     placeholder_focus: Vec<Element>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
-    password_prev: HashMap<NodeId, String>,
+    password_prev: HashMap<NodeId, PasswordBefore>,
     pending_reconcile: HashSet<NodeId>,
     dom_action_in_flight: bool,
     deferred_focus_target: Option<NodeId>,
@@ -665,7 +686,9 @@ impl WebDomBridge {
                         && spec.input_type == Some("password")
                         && let Some(val) = read_text_value(&target)
                     {
-                        bridge.password_prev.insert(node_id, val);
+                        bridge
+                            .password_prev
+                            .insert(node_id, PasswordBefore::value(val));
                     }
                     if InteractionKind::from_spec(spec) == InteractionKind::Text
                         && supports_dom_selection(spec)
@@ -734,7 +757,8 @@ impl WebDomBridge {
             self.viewport_listeners.push(l);
         }
 
-        // 3. BeforeInput delegation (password snapshot before edits).
+        // 3. BeforeInput delegation: snapshot a password field's value and selection, so the
+        // `input` that follows can be forwarded as the exact edit instead of a value diff.
         if let Some(l) = add_listener_with_options(
             &container_target,
             "beforeinput",
@@ -744,14 +768,31 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
+                let input = event.dyn_ref::<InputEvent>();
+                // Mid-composition values are not a baseline; compositionend commits from the last.
+                if input.is_some_and(InputEvent::is_composing) {
+                    return;
+                }
                 try_with_bridge_mut(id, |bridge| {
                     if let Some(spec) = bridge.tree.spec(node_id)
                         && InteractionKind::from_spec(spec) == InteractionKind::Text
                         && !spec.read_only
                         && spec.input_type == Some("password")
-                        && let Some(val) = read_text_value(&target)
+                        && let Some(value) = read_text_value(&target)
                     {
-                        bridge.password_prev.insert(node_id, val);
+                        let selection =
+                            read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                        let data = input
+                            .filter(|ie| ie.input_type().starts_with("insert"))
+                            .and_then(InputEvent::data);
+                        bridge.password_prev.insert(
+                            node_id,
+                            PasswordBefore {
+                                value,
+                                selection,
+                                data,
+                            },
+                        );
                     }
                 });
             },
@@ -766,7 +807,7 @@ impl WebDomBridge {
             false,
             true,
             move |event| {
-                let Some((_, node_id)) = event_node_target(&event) else {
+                let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
                 let hit = try_with_bridge_mut(id, |bridge| {
@@ -774,6 +815,21 @@ impl WebDomBridge {
                         && InteractionKind::from_spec(spec) == InteractionKind::Text
                         && !spec.read_only
                     {
+                        // The selection now is exactly what the composition will replace.
+                        if spec.input_type == Some("password")
+                            && let Some(value) = read_text_value(&target)
+                        {
+                            let selection =
+                                read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                            bridge.password_prev.insert(
+                                node_id,
+                                PasswordBefore {
+                                    value,
+                                    selection,
+                                    data: None,
+                                },
+                            );
+                        }
                         bridge.composing_nodes.borrow_mut().insert(node_id);
                         true
                     } else {
@@ -833,13 +889,15 @@ impl WebDomBridge {
                         if let Some(pw) = commit_text_value(
                             &target,
                             node_id,
-                            is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
+                            is_pw.then(|| prev_pw.unwrap_or_default()).as_ref(),
                             &dom_owned,
                             &queue,
                             &wakeup,
                         ) {
                             try_with_bridge_mut(id, |bridge| {
-                                bridge.password_prev.insert(node_id, pw);
+                                bridge
+                                    .password_prev
+                                    .insert(node_id, PasswordBefore::value(pw));
                             });
                         }
                     }
@@ -887,13 +945,15 @@ impl WebDomBridge {
                     if let Some(pw) = commit_text_value(
                         &target,
                         node_id,
-                        is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
+                        is_pw.then(|| prev_pw.unwrap_or_default()).as_ref(),
                         &dom_owned,
                         &queue,
                         &wakeup,
                     ) {
                         try_with_bridge_mut(id, |bridge| {
-                            bridge.password_prev.insert(node_id, pw);
+                            bridge
+                                .password_prev
+                                .insert(node_id, PasswordBefore::value(pw));
                         });
                     }
                 }
@@ -1347,6 +1407,12 @@ impl WebDomBridge {
                 if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
                     sync_checked(input, spec.toggled);
                 }
+                if spec.input_type == Some("password")
+                    && let Some(value) = read_text_value(el)
+                {
+                    // The DOM value may have just been re-masked: it is the next edit's baseline.
+                    self.password_prev.insert(id, PasswordBefore::value(value));
+                }
             }
         }
     }
@@ -1607,6 +1673,13 @@ impl WebDomBridge {
             self.hoisted_children.get(&id).map(Vec::as_slice),
             self.bridge_id,
         );
+        if !skip_text_sync
+            && spec.input_type == Some("password")
+            && let Some(value) = read_text_value(&element)
+        {
+            // The DOM value may have just been re-masked: it is the next edit's baseline.
+            self.password_prev.insert(id, PasswordBefore::value(value));
+        }
         if attr_old.is_none_or(|o| o.bounds != spec.bounds) {
             apply_bounds(
                 &element,
@@ -1842,7 +1915,7 @@ fn first_focusable_within(root: &Element) -> Option<Element> {
 fn commit_text_value(
     target: &Element,
     id: NodeId,
-    prev_pw: Option<&str>,
+    prev_pw: Option<&PasswordBefore>,
     owned_selection: &RefCell<HashSet<NodeId>>,
     queue: &ActionQueue,
     wakeup: &RepaintWakeup,
@@ -1852,7 +1925,15 @@ fn commit_text_value(
         && new_val.chars().any(is_password_mask_char)
     {
         let caret = read_dom_selection(target).map(|(anchor, focus)| anchor.max(focus));
-        let (anchor_utf16, focus_utf16, inserted) = password_diff_utf16(prev, &new_val, caret);
+        // The exact edit from `beforeinput`'s selection; the value diff is only a fallback
+        // (IME, drag and drop, or a missing snapshot).
+        let (anchor_utf16, focus_utf16, inserted) = prev
+            .selection
+            .zip(caret)
+            .and_then(|(before, caret)| {
+                exact_edit_utf16(&prev.value, &new_val, before, caret, prev.data.as_deref())
+            })
+            .unwrap_or_else(|| password_diff_utf16(&prev.value, &new_val, caret));
         push_text_event(
             queue,
             wakeup,
@@ -2143,6 +2224,42 @@ fn dom_password_mask(val: &str) -> String {
         .collect()
 }
 
+/// The exact edit `(start, end, inserted)` in UTF-16 units, from the selection `before` the
+/// edit and the caret after it.
+///
+/// Typing, pasting, replacing a selection and deleting all keep the text before the earlier
+/// of the selection start and the new caret, and the text after the new caret. What lies
+/// between in the new value replaced the rest of the old one. Returns `None` when the values
+/// contradict that (IME, drag and drop), or the inserted text disagrees with `data`.
+fn exact_edit_utf16(
+    old: &str,
+    new: &str,
+    before: (usize, usize),
+    caret: usize,
+    data: Option<&str>,
+) -> Option<(usize, usize, String)> {
+    let old_u16: Vec<u16> = old.encode_utf16().collect();
+    let new_u16: Vec<u16> = new.encode_utf16().collect();
+    let (sel_start, sel_end) = before;
+    if sel_start > sel_end || sel_end > old_u16.len() || caret > new_u16.len() {
+        return None;
+    }
+    let prefix = sel_start.min(caret);
+    let suffix = new_u16.len() - caret;
+    let old_end = old_u16.len().checked_sub(suffix)?;
+    if old_end < prefix
+        || old_u16[..prefix] != new_u16[..prefix]
+        || old_u16[old_end..] != new_u16[caret..]
+    {
+        return None;
+    }
+    let inserted = String::from_utf16(&new_u16[prefix..caret]).ok()?;
+    if data.is_some_and(|d| d != inserted) {
+        return None;
+    }
+    Some((prefix, old_end, inserted))
+}
+
 /// Diffs two masked password values into `(start, end, inserted)` UTF-16 replacement data.
 ///
 /// `caret` is the DOM caret after the edit. Typing, pasting and deleting leave the text after
@@ -2268,10 +2385,31 @@ fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
                 // per UTF-8 byte, so egui's 3-byte bullets would be read as three glyphs each.
                 let masked = dom_password_mask(val);
                 let current = input_el.value();
-                if current.chars().count() != masked.chars().count()
-                    || (masked.is_empty() && !current.is_empty())
-                {
+                if current != masked {
+                    // Re-mask typed characters, which would otherwise stay in the DOM as
+                    // plaintext while the character count matches. Setting the value moves the
+                    // caret to the end, so restore the selection by character index: a raw
+                    // emoji is two UTF-16 units but its mask is one.
+                    let selection = selection_fields(element);
                     input_el.set_value(&masked);
+                    if let Some((Some(start), Some(end), dir)) = selection {
+                        let to_mask = |offset: u32| {
+                            let mut units = 0;
+                            let index = current
+                                .chars()
+                                .take_while(|c| {
+                                    units += c.len_utf16();
+                                    units <= offset as usize
+                                })
+                                .count();
+                            u32::try_from(index).unwrap_or(u32::MAX)
+                        };
+                        let _ = input_el.set_selection_range_with_direction(
+                            to_mask(start),
+                            to_mask(end),
+                            dir.as_deref().unwrap_or("none"),
+                        );
+                    }
                 }
             } else if input_el.value() != val {
                 input_el.set_value(val);
@@ -2842,6 +2980,79 @@ mod tests {
             password_diff_utf16("***", "**", None),
             (2, 3, String::new())
         );
+    }
+
+    /// For a real edit (insert, replace a selection, Backspace, Delete), the exact edit derived
+    /// from the selection before and the caret after must be that same edit, not merely one
+    /// that rebuilds the value.
+    #[wasm_bindgen_test]
+    fn exact_edit_recovers_the_edit_that_was_made() {
+        let alphabet = ['*', '*', 'a', '\u{2022}', '\u{1F600}', '\u{1F601}'];
+        let mut seed: u64 = 0x5DEE_CE66_D1A4_F87B;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let utf16_len = |s: &[char]| s.iter().map(|c| c.len_utf16()).sum::<usize>();
+        for _ in 0..20_000 {
+            let old: Vec<char> = (0..next(7))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            // A selection on character boundaries, like a browser's.
+            let (mut a, mut b) = (next(old.len() + 1), next(old.len() + 1));
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let (start, end, inserted): (usize, usize, Vec<char>) = match next(4) {
+                // Type or paste over the selection.
+                0 | 1 => (
+                    a,
+                    b,
+                    (0..1 + next(3))
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect(),
+                ),
+                // Backspace: the selection, or the character before a collapsed caret.
+                2 => (if a == b { a.saturating_sub(1) } else { a }, b, Vec::new()),
+                // Delete: the selection, or the character after a collapsed caret.
+                _ => (
+                    a,
+                    if a == b { (b + 1).min(old.len()) } else { b },
+                    Vec::new(),
+                ),
+            };
+            let new: Vec<char> = old[..start]
+                .iter()
+                .chain(&inserted)
+                .chain(&old[end..])
+                .copied()
+                .collect();
+            let caret = utf16_len(&new[..start + inserted.len()]);
+            let before = (utf16_len(&old[..a]), utf16_len(&old[..b]));
+            let (old_s, new_s): (String, String) = (old.iter().collect(), new.iter().collect());
+            let inserted_s: String = inserted.iter().collect();
+            let data = (!inserted.is_empty()).then_some(inserted_s.as_str());
+            let got = exact_edit_utf16(&old_s, &new_s, before, caret, data);
+            // A no-op edit (deleting at an edge) may be reported at either neighbour.
+            if old == new {
+                continue;
+            }
+            assert_eq!(
+                got,
+                Some((
+                    utf16_len(&old[..start]),
+                    utf16_len(&old[..end]),
+                    inserted_s.clone()
+                )),
+                "{old_s:?} -> {new_s:?} sel {before:?} caret {caret}"
+            );
+        }
+        // `data` that disagrees with the values means the snapshot is not for this edit.
+        assert_eq!(exact_edit_utf16("**", "**x", (2, 2), 3, Some("y")), None);
+        // A caret that contradicts the values falls back too.
+        assert_eq!(exact_edit_utf16("ab", "xyz", (2, 2), 0, None), None);
     }
 
     /// Applying the reported edit to `old` must give back `new`, for any values and caret.
