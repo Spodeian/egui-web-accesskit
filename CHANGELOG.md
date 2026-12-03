@@ -10,6 +10,7 @@ The crate versions mirror `egui`'s minor version:
 ## Unreleased
 
 ### Added
+- `WebAccessKitPlugin::with_lost_focus(LostFocus)`: where keyboard focus goes when egui removes the control that has it, for example a button that hides itself when activated from the keyboard. Focus used to fall to `document.body`, leaving screen readers with no focused element. The default, `LostFocus::Root`, matches native egui, which reports its root as focused once the focused widget is gone: the app's root region takes focus and the next Tab moves to its first control. `LostFocus::NextControl` focuses the control after the removed one and tells egui; `LostFocus::Body` keeps the browser's behaviour. The demo's `?dismiss=1` page and end-to-end tests cover all three.
 - Demo: a reload-based screen reader mirror toggle (`?bridge=off`, and a button that reloads the page with the opposite setting). egui keeps one plugin per type, so a torn-down bridge cannot be re-added in place.
 - Demo: a section heading whose level toggles between 2 and 3, with an end-to-end test that focus stays on the control that changes it.
 - Unit tests for the wasm32-only helpers in `src/dom.rs` (`wasm-bindgen-test`), run by CI.
@@ -17,6 +18,7 @@ The crate versions mirror `egui`'s minor version:
 - CI: per-branch GitHub Pages publishing, a post-deploy smoke test, formatting, licence (`cargo-deny`) and Prettier gates. Firefox runs headed under Xvfb as a non-required job.
 
 ### Changed
+- The root region is no longer a Tab stop while no egui widget has focus. AccessKit counts the focused node as focusable, and egui reports its root as focused then, so the root got `tabindex="0"`: a nameless first Tab stop that came and went as focus moved.
 - Mirrored elements are positioned in egui's physical pixels, and the overlay maps them to CSS pixels with one `transform: scale(...)`. A zoom, device-pixel-ratio or canvas-size change now rewrites the overlay's transform instead of every element's position and size.
 - The overlay stays aligned under an ancestor's CSS `zoom` and when an ancestor of the canvas has a `transform`, `filter` or `contain` that makes it the containing block of fixed-position elements. Zoom multiplied the overlay's own position, size and scale a second time, and a containing-block ancestor offset it. After each sync the overlay measures where it landed and solves for the `left`, `top` and scale that put it on the canvas content box.
 - Moving the canvas's padding or border from one side to the other (same total) moves the content box without moving or resizing either box; a change to the canvas's own `style` or `class` attribute now realigns the overlay.

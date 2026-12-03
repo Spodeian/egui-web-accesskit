@@ -13,6 +13,7 @@ use web_sys::{
     Window,
 };
 
+use crate::LostFocus;
 use crate::attrs::{
     InteractionKind, attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper,
     natively_focusable, text_content,
@@ -490,6 +491,7 @@ pub(crate) struct WebDomBridge {
     modal_dirty: bool,
     /// Focus decisions for keyboard-opened dialogs and lazy activation.
     focus_machine: FocusMachine,
+    lost_focus: LostFocus,
     inert_elements: Vec<Element>,
     queue: ActionQueue,
     repaint_wakeup: RepaintWakeup,
@@ -528,6 +530,7 @@ impl WebDomBridge {
         id: u64,
         canvas_id: &str,
         lazy: bool,
+        lost_focus: LostFocus,
         queue: ActionQueue,
         wakeup: Box<dyn Fn()>,
         activate: ActivateCallback,
@@ -632,6 +635,7 @@ impl WebDomBridge {
             modal_nodes: HashSet::new(),
             modal_dirty: false,
             focus_machine: FocusMachine::default(),
+            lost_focus,
             inert_elements: Vec::new(),
             queue,
             repaint_wakeup: Rc::new(RefCell::new(Some(wakeup))),
@@ -1194,6 +1198,26 @@ impl WebDomBridge {
             focus_change,
         } = self.tree.apply_update_diff(update);
 
+        // Where a removed focused control sat among the controls that stay, measured before this
+        // update changes the DOM. A position, not the next element: egui's automatic ids shift,
+        // recreating the controls after it.
+        let lost_index = match prev_focused_id {
+            Some(id) if self.lost_focus == LostFocus::NextControl && removals.contains(&id) => {
+                self.elements.get(&id).map(|el| {
+                    let removed: HashSet<NodeId> = removals.iter().copied().collect();
+                    keyboard_focusables(&self.container)
+                        .iter()
+                        .filter(|other| {
+                            el.compare_document_position(other)
+                                & web_sys::Node::DOCUMENT_POSITION_PRECEDING
+                                != 0
+                                && parse_node_id(other).is_none_or(|id| !removed.contains(&id))
+                        })
+                        .count()
+                })
+            }
+            _ => None,
+        };
         for (old, spec) in upserts {
             self.upsert_node(old.as_ref(), spec);
         }
@@ -1243,6 +1267,12 @@ impl WebDomBridge {
         self.run_focus(|machine, env| {
             machine.after_update(env, had_modal, has_modal, prev_focused_id, dom_action)
         });
+        // The focused control was removed and nothing else took focus, so it fell to the body.
+        if prev_focused_id.is_some_and(|id| !self.elements.contains_key(&id))
+            && (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body
+        {
+            self.refocus_lost_control(lost_index);
+        }
         if self.focus_machine.idle() {
             self.release_placeholder_focus();
         } else if let Some(wakeup) = self.repaint_wakeup.borrow().as_ref() {
@@ -1302,6 +1332,35 @@ impl WebDomBridge {
         // Tell egui, which does not see focus the bridge moves itself.
         if announce && let Some(id) = parse_node_id(&target) {
             push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
+        }
+    }
+
+    /// Moves focus that fell to the body when its control was removed, per [`LostFocus`]: inside
+    /// an open dialog, the dialog stands in for the root.
+    /// `lost_index` is how many controls that stay preceded the removed one, so the control
+    /// now at that index followed it.
+    fn refocus_lost_control(&mut self, lost_index: Option<usize>) {
+        if self.lost_focus == LostFocus::Body {
+            return;
+        }
+        let next = lost_index.and_then(|index| {
+            let mut controls = keyboard_focusables(&self.container);
+            let el = if index < controls.len() {
+                controls.swap_remove(index)
+            } else {
+                controls.pop()?
+            };
+            parse_node_id(&el).map(|id| (el, id))
+        });
+        if let Some((el, id)) = next {
+            self.focus_element(&el);
+            // Tell egui, which does not see focus the bridge moves itself.
+            push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
+        } else if self.find_top_modal_element().is_some() {
+            // The root contains the open dialog; focus on it would leave the dialog.
+            self.run_focus(|_, _| Some(FocusAction::DialogPlaceholder));
+        } else {
+            self.run_focus(|_, _| Some(FocusAction::RootPlaceholder));
         }
     }
 
@@ -2164,6 +2223,17 @@ const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([aria-disabled='tru
      input:not([disabled]):not([type='hidden']):not([aria-disabled='true']), \
      select:not([disabled]), textarea:not([disabled]), a[href], \
      [tabindex]:not([tabindex='-1']):not([aria-disabled='true'])";
+
+/// The keyboard-focusable elements of `container` outside `inert` subtrees, in document order.
+fn keyboard_focusables(container: &Element) -> Vec<Element> {
+    let Ok(list) = container.query_selector_all(FOCUSABLE_SELECTOR) else {
+        return Vec::new();
+    };
+    (0..list.length())
+        .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+        .filter(|el| el.closest("[inert]").ok().flatten().is_none())
+        .collect()
+}
 
 /// First keyboard-focusable descendant of a dialog, in document order.
 fn first_focusable_within(root: &Element) -> Option<Element> {
