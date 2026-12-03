@@ -1418,18 +1418,10 @@ impl WebDomBridge {
                 rect.height()
             };
 
-            let buf_w = f64::from(buf_size.0);
-            let buf_h = f64::from(buf_size.1);
-            let scale_x = if buf_w > 0.0 && content_w > 0.0 {
-                content_w / buf_w
-            } else {
-                1.0 / dpr
-            };
-            let scale_y = if buf_h > 0.0 && content_h > 0.0 {
-                content_h / buf_h
-            } else {
-                1.0 / dpr
-            };
+            // eframe maps a pointer to `(clientX - content left) / zoom` points, and egui reports
+            // bounds as `points * zoom * devicePixelRatio`, so 1 / dpr is the exact inverse. The
+            // canvas buffer ratio is only close to it: it is rounded and can differ from the DPR.
+            let (scale_x, scale_y) = (1.0 / dpr, 1.0 / dpr);
 
             // The overlay's own box is in physical pixels; the transform brings it back to
             // the canvas's content size in CSS pixels.
