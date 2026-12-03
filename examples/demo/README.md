@@ -22,6 +22,7 @@ cargo install trunk
   trunk build
   ```
 
+- **Fuzz mode (`?fuzz=1`):** replaces the demo with a deterministic random UI for the step in `#step=N` or `?step=N`: nested containers whose AccessKit roles change, and labels, buttons, checkboxes, links, text fields, sliders, collapsing sections and combo boxes. The E2E suite steps one page through many UI changes and checks its mirror matches a page loaded straight at the last step.
 - **Window mode (`?window=1`):** adds a floating `egui::Window` with a "Window action" button, used by the E2E suite to check that controls inside a window are mirrored at their real position.
 - **Teardown mode (`?teardown=1`):** unmounts the mirror with `WebAccessKitPlugin::teardown` a few frames after startup, used by the E2E suite.
 
