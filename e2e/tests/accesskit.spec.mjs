@@ -16,6 +16,50 @@ async function settleFrames(page) {
   );
 }
 
+/** Structural rules any mirror state must satisfy; returns the violations found. */
+function mirrorProblems(page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('[data-egui-accesskit="true"]');
+    const problems = [];
+    const seen = new Set();
+    for (const el of root.querySelectorAll("[data-accesskit-id]")) {
+      if (seen.has(el.id)) problems.push(`duplicate id ${el.id}`);
+      seen.add(el.id);
+      const leaf = el.parentElement?.closest("button, input, textarea, a");
+      if (leaf && root.contains(leaf)) problems.push(`${el.id} is nested in leaf ${leaf.id}`);
+      for (const ref of [
+        "aria-controls",
+        "aria-describedby",
+        "aria-errormessage",
+        "aria-activedescendant",
+      ]) {
+        for (const id of (el.getAttribute(ref) ?? "").split(" ").filter(Boolean)) {
+          if (!document.getElementById(id)) problems.push(`${el.id} ${ref} -> missing ${id}`);
+        }
+      }
+      const toggles = ["aria-pressed", "aria-checked", "aria-selected"].filter((a) =>
+        el.hasAttribute(a)
+      );
+      if (toggles.length > 1) problems.push(`${el.id} has ${toggles.join(" and ")}`);
+      const ownText = [...el.childNodes].some(
+        (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim()
+      );
+      if (ownText && el.querySelector("[data-accesskit-id]")) {
+        problems.push(`${el.id} mixes its own text with mirrored children`);
+      }
+    }
+    return problems;
+  });
+}
+
+/** Collects page errors and console errors (a wasm panic surfaces as a page error). */
+function collectErrors(page, errors) {
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+}
+
 test.describe("egui-web-accesskit E2E", () => {
   test("mirrors widgets, passes axe-core ARIA checks, routes DOM/keyboard/password/scroll interactions, preserves focus, and tracks zoom", async ({
     page,
@@ -706,6 +750,45 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(lost).toBe(0);
   });
 
+  test("controls are mirrored at their real position on a high-density display", async ({
+    browser,
+  }) => {
+    // At a device pixel ratio of 2 the canvas buffer is twice its CSS size, so the overlay's
+    // transform scales by 0.5. A real click at a mirrored control's centre must reach egui.
+    const context = await browser.newContext({ deviceScaleFactor: 2 });
+    const page = await context.newPage();
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const display = await page.evaluate(() => {
+      const canvas = document.getElementById("the_canvas_id");
+      return {
+        dpr: window.devicePixelRatio,
+        bufferRatio: canvas.width / canvas.clientWidth,
+        transform: document.querySelector('[data-egui-accesskit="true"]').style.transform,
+      };
+    });
+    // Chromium's and Firefox's DPR emulation leave the canvas buffer at CSS size while
+    // devicePixelRatio is 2, so eframe itself draws and hit-tests in different places there.
+    // A real display (and WebKit's emulation) keeps them consistent.
+    test.skip(
+      Math.abs(display.bufferRatio - display.dpr) > 0.01,
+      `DPR emulation is inconsistent here (devicePixelRatio ${display.dpr}, buffer ratio ${display.bufferRatio})`
+    );
+    expect(display.transform).toBe("scale(0.5, 0.5)");
+
+    await clickWithMouse(page, incBtn);
+    await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
+    const notify = overlay.getByRole("checkbox", { name: "Enable notifications" });
+    await clickWithMouse(page, notify);
+    await expect(notify).toHaveAttribute("aria-checked", "true");
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
   test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
     const errors = [];
     page.on("pageerror", (err) => errors.push(err.message));
@@ -1064,40 +1147,6 @@ test.describe("egui-web-accesskit E2E", () => {
         const root = document.querySelector('[data-egui-accesskit="true"]');
         return [...root.children].filter((c) => c.hasAttribute("data-accesskit-id")).map(walk);
       });
-    // Structural rules any mirror state must satisfy, checked after every step.
-    const invariantProblems = (page) =>
-      page.evaluate(() => {
-        const root = document.querySelector('[data-egui-accesskit="true"]');
-        const problems = [];
-        const seen = new Set();
-        for (const el of root.querySelectorAll("[data-accesskit-id]")) {
-          if (seen.has(el.id)) problems.push(`duplicate id ${el.id}`);
-          seen.add(el.id);
-          const leaf = el.parentElement?.closest("button, input, textarea, a");
-          if (leaf && root.contains(leaf)) problems.push(`${el.id} is nested in leaf ${leaf.id}`);
-          for (const ref of [
-            "aria-controls",
-            "aria-describedby",
-            "aria-errormessage",
-            "aria-activedescendant",
-          ]) {
-            for (const id of (el.getAttribute(ref) ?? "").split(" ").filter(Boolean)) {
-              if (!document.getElementById(id)) problems.push(`${el.id} ${ref} -> missing ${id}`);
-            }
-          }
-          const toggles = ["aria-pressed", "aria-checked", "aria-selected"].filter((a) =>
-            el.hasAttribute(a)
-          );
-          if (toggles.length > 1) problems.push(`${el.id} has ${toggles.join(" and ")}`);
-          const ownText = [...el.childNodes].some(
-            (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim()
-          );
-          if (ownText && el.querySelector("[data-accesskit-id]")) {
-            problems.push(`${el.id} mixes its own text with mirrored children`);
-          }
-        }
-        return problems;
-      });
     const showStep = async (page, step) => {
       const overlay = page.locator('[data-egui-accesskit="true"]');
       await expect(overlay.getByText(`Fuzz step ${step}`, { exact: true })).toBeAttached({
@@ -1107,7 +1156,9 @@ test.describe("egui-web-accesskit E2E", () => {
       for (let i = 0; i < 4; i++) await settleFrames(page);
     };
 
+    const errors = [];
     const incremental = await browser.newPage();
+    collectErrors(incremental, errors);
     await incremental.goto("/?fuzz=1#step=0");
     await showStep(incremental, 0);
     let step = 0;
@@ -1123,14 +1174,77 @@ test.describe("egui-web-accesskit E2E", () => {
           location.hash = `step=${s}`;
         }, step);
         await showStep(incremental, step);
-        expect(await invariantProblems(incremental), `step ${step}`).toEqual([]);
+        expect(await mirrorProblems(incremental), `step ${step}`).toEqual([]);
       }
       const fresh = await browser.newPage();
+      collectErrors(fresh, errors);
       await fresh.goto(`/?fuzz=1&step=${checkpoint}`);
       await showStep(fresh, checkpoint);
       expect(await snapshot(incremental), `step ${checkpoint}`).toEqual(await snapshot(fresh));
       await fresh.close();
     }
     await incremental.close();
+    expect(errors).toEqual([]);
+  });
+
+  test("random keyboard interaction keeps the mirror consistent", async ({ page, context }) => {
+    // FUZZ_ACTIONS=1000 runs a longer sequence locally.
+    const actions = Number(process.env.FUZZ_ACTIONS ?? 120);
+    test.setTimeout(Math.max(120_000, actions * 1_500));
+    const errors = [];
+    collectErrors(page, errors);
+    // Links in the fuzz UI open in a new tab; never leave the page under test.
+    await context.route("https://example.com/**", (route) => route.abort());
+    context.on("page", (popup) => popup.close());
+
+    await page.goto("/?fuzz=1#step=0");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    await expect(overlay.getByText("Fuzz step 0", { exact: true })).toBeAttached({
+      timeout: 15000,
+    });
+
+    let seed = 0x2468ace1;
+    const next = (bound) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed % bound;
+    };
+    const keys = [
+      "Tab",
+      "Shift+Tab",
+      "Space",
+      "Enter",
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowRight",
+      "x",
+      "Backspace",
+      "Escape",
+    ];
+    let step = 0;
+    for (let i = 0; i < actions; i++) {
+      if (next(4) === 0) {
+        step += 1;
+        await page.evaluate((s) => {
+          location.hash = `step=${s}`;
+        }, step);
+      }
+      // Like a screen reader moving its cursor, sometimes jump to a random mirrored control.
+      if (next(5) === 0) {
+        await page.evaluate((pick) => {
+          const controls = document.querySelectorAll('[data-egui-accesskit="true"] [data-ak-kind]');
+          controls[pick % Math.max(controls.length, 1)]?.focus();
+        }, next(1000));
+      }
+      const key = keys[next(keys.length)];
+      await page.keyboard.press(key);
+      for (let f = 0; f < 3; f++) await settleFrames(page);
+      const where = `action ${i} (${key}, step ${step})`;
+      expect(await mirrorProblems(page), where).toEqual([]);
+      const staleFocus = await page.evaluate(
+        () => document.activeElement !== null && !document.activeElement.isConnected
+      );
+      expect(staleFocus, `${where}: focus left on a removed element`).toBe(false);
+      expect(errors, where).toEqual([]);
+    }
   });
 });
