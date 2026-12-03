@@ -85,6 +85,23 @@ impl WebAccessKitConfig {
     }
 }
 
+/// Where keyboard focus goes when `egui` removes the mirrored control that has it, for example
+/// a button that hides itself when activated from the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LostFocus {
+    /// Follow `egui`, which reports its root as focused once the focused widget is gone: focus
+    /// the app's root region. The next Tab moves to the app's first control, as in native `egui`.
+    #[default]
+    Root,
+    /// Focus the next mirrored control after the removed one (else the one before it, else the
+    /// root region) and tell `egui`, so both agree. A text field focused this way takes `egui`'s
+    /// keyboard focus.
+    NextControl,
+    /// Leave focus where the browser puts it, on `document.body`. The browser's Tab still
+    /// continues from where the removed control was.
+    Body,
+}
+
 /// Drop-in [`egui::Plugin`] that mirrors `egui`'s AccessKit tree to the browser DOM on `wasm32`.
 ///
 /// On non-`wasm32` targets this plugin is a no-op so native desktop builds continue using
@@ -108,6 +125,8 @@ pub struct WebAccessKitPlugin {
     bridge_id: u64,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     config: WebAccessKitConfig,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    lost_focus: LostFocus,
     #[cfg(target_arch = "wasm32")]
     queue: dom::ActionQueue,
 }
@@ -131,9 +150,18 @@ impl WebAccessKitPlugin {
         Self {
             bridge_id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::Relaxed),
             config,
+            lost_focus: LostFocus::default(),
             #[cfg(target_arch = "wasm32")]
             queue: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Sets where keyboard focus goes when `egui` removes the control that has it.
+    /// Defaults to [`LostFocus::Root`], which matches native `egui`.
+    #[must_use]
+    pub fn with_lost_focus(mut self, lost_focus: LostFocus) -> Self {
+        self.lost_focus = lost_focus;
+        self
     }
 
     /// Creates a plugin bound directly to a `<canvas>` element (works inside a Shadow DOM).
@@ -211,6 +239,7 @@ impl egui::Plugin for WebAccessKitPlugin {
             self.bridge_id,
             &self.config.canvas_id,
             self.config.lazy,
+            self.lost_focus,
             Arc::clone(&self.queue),
             wakeup,
             activate,
