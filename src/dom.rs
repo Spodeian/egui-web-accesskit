@@ -1108,6 +1108,10 @@ impl WebDomBridge {
         });
         if self.focus_machine.idle() {
             self.release_placeholder_focus();
+        } else if let Some(wakeup) = self.repaint_wakeup.borrow().as_ref() {
+            // A pending focus move (waiting for controls to be mirrored) needs another update;
+            // do not rely on egui happening to repaint.
+            wakeup();
         }
 
         if scale_changed {
