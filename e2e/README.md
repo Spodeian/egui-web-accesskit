@@ -54,6 +54,7 @@ npx playwright test --project=chrome --headed
 - Password masking safety (no plaintext in the DOM) and `ReplaceSelectedText` / `SetValue` edits.
 - `ScrollArea` `PageDown` / `PageUp` scroll actions and `ScrollIntoView` on DOM focus, idle outer-page scroll/offset realignment, and `devicePixelRatio` zoom alignment against real `<canvas>` pointer clicks.
 - Shadow DOM hosting via `WebAccessKitPlugin::from_canvas` (`/?shadow=1`), including `shadowRoot.activeElement` focus retention.
+- Where focus goes when the focused control is removed (`/?dismiss=1`, with `&lost=next` or `&lost=body` for the other `LostFocus` policies and `&modal=1` inside a modal dialog), and that the root region is not a Tab stop.
 - Deferred AccessKit activation via `WebAccessKitPlugin::new_lazy` (`/?lazy=1`), including focus restoration when the activation button is focused and removed.
 - Real pointer clicks through the transparent overlay (`Increment counter`, `Enable notifications`), and keyboard `Space` on checkboxes and comboboxes.
 - Dialog focus: keyboard Enter/Space opens it with focus inside, Tab/Shift+Tab wrap across all three dialog controls, Escape restores focus to the opener, Cancel/Confirm results reach the app, and a pointer-opened dialog leaves DOM focus on the canvas.

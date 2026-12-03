@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 use eframe::egui;
 #[cfg(target_arch = "wasm32")]
-use egui_web_accesskit::WebAccessKitPlugin;
+use egui_web_accesskit::{LostFocus, WebAccessKitPlugin};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,6 +448,14 @@ fn main() {
         let mirror_on = !search.contains("bridge=off");
         let show_window = search.contains("window=1");
         let fuzz = search.contains("fuzz=1");
+        let dismiss = search.contains("dismiss=1");
+        let lost_focus = if search.contains("lost=next") {
+            LostFocus::NextControl
+        } else if search.contains("lost=body") {
+            LostFocus::Body
+        } else {
+            LostFocus::Root
+        };
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -471,7 +479,8 @@ fn main() {
             WebAccessKitPlugin::new_lazy("the_canvas_id")
         } else {
             WebAccessKitPlugin::new("the_canvas_id")
-        };
+        }
+        .with_lost_focus(lost_focus);
 
         let web_options = eframe::WebOptions::default();
         eframe::WebRunner::new()
@@ -481,6 +490,12 @@ fn main() {
                 Box::new(move |cc| {
                     if mirror_on {
                         cc.egui_ctx.add_plugin(plugin);
+                    }
+                    if dismiss {
+                        return Ok(Box::new(DismissApp {
+                            in_modal: search.contains("modal=1"),
+                            ..DismissApp::default()
+                        }));
                     }
                     let mut app = DemoApp {
                         mirror_on,
@@ -497,6 +512,61 @@ fn main() {
             .await
             .expect("failed to start eframe");
     });
+}
+
+/// `?dismiss=1`: a control that removes itself when activated, between two that stay, for the
+/// end-to-end tests of where focus goes then (`?lost=next` / `?lost=body` pick the policy, and
+/// `&modal=1` puts the controls in a modal dialog).
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct DismissApp {
+    in_modal: bool,
+    dismissed: bool,
+    presses: u32,
+    note: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl eframe::App for DismissApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.in_modal {
+            egui::CentralPanel::default().show(ui, |ui| ui.label("Behind the dialog"));
+            egui::Modal::new(ui.make_persistent_id("dismiss_modal")).show(ui.ctx(), |ui| {
+                let dialog_id = ui.response().id;
+                ui.ctx().accesskit_node_builder(dialog_id, |node| {
+                    node.set_role(egui::accesskit::Role::Dialog);
+                    node.set_label("Dismiss dialog");
+                    node.set_modal();
+                });
+                self.controls(ui);
+            });
+        } else {
+            egui::CentralPanel::default().show(ui, |ui| self.controls(ui));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DismissApp {
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Before").clicked() {
+            self.presses += 1;
+        }
+        // Its own id scope, so the controls after it keep their ids once it is gone.
+        if !self.dismissed
+            && ui
+                .push_id("dismiss", |ui| ui.button("Dismiss"))
+                .inner
+                .clicked()
+        {
+            self.dismissed = true;
+        }
+        if ui.button("After").clicked() {
+            self.presses += 1;
+        }
+        ui.label(format!("Pressed {} times", self.presses));
+        ui.text_edit_singleline(&mut self.note);
+    }
 }
 
 /// `?fuzz=1`: a deterministic random UI for a step number, so the end-to-end suite can check
