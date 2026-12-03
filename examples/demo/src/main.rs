@@ -589,9 +589,13 @@ mod fuzz {
                 ui.checkbox(&mut checked, format!("Check {slot}"))
             }
             3 => ui.heading(format!("Heading {slot}")),
-            4 => ui.hyperlink_to(
-                format!("Link {slot}"),
-                format!("https://example.com/{slot}"),
+            // A new tab, so activating a link never navigates the page under test away.
+            4 => ui.add(
+                egui::Hyperlink::from_label_and_url(
+                    format!("Link {slot}"),
+                    format!("https://example.com/{slot}"),
+                )
+                .open_in_new_tab(true),
             ),
             5 => ui.selectable_label(flag, format!("Select {slot}")),
             6 => ui.radio(flag, format!("Radio {slot}")),

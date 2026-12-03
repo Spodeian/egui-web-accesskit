@@ -526,6 +526,9 @@ impl WebDomBridge {
             let _ = style.set_property("opacity", "0");
             let _ = style.set_property("pointer-events", "none");
             let _ = style.set_property("z-index", "1");
+            // Mirrored bounds are in egui's physical pixels; one `transform` on the overlay
+            // maps them to CSS pixels, so a zoom or resize rewrites one style, not every node.
+            let _ = style.set_property("transform-origin", "0 0");
             if canvas.is_some() {
                 let _ = style.set_property("overflow", "hidden");
                 let _ = style.set_property("contain", "strict");
@@ -612,7 +615,7 @@ impl WebDomBridge {
             bounds_buf: String::with_capacity(32),
         };
         if bridge.activated {
-            let _ = bridge.sync_viewport();
+            bridge.sync_viewport();
         }
         Some(bridge)
     }
@@ -1077,7 +1080,7 @@ impl WebDomBridge {
         let had_modal = !self.modal_nodes.is_empty();
         self.run_focus(|machine, env| machine.before_update(env));
 
-        let (scale, scale_changed) = self.sync_viewport();
+        self.sync_viewport();
         let TreeDelta {
             upserts,
             children_ops,
@@ -1086,7 +1089,7 @@ impl WebDomBridge {
         } = self.tree.apply_update_diff(update);
 
         for (old, spec) in upserts {
-            self.upsert_node(old.as_ref(), spec, scale);
+            self.upsert_node(old.as_ref(), spec);
         }
         for (parent, children) in children_ops {
             self.set_children(parent, &children);
@@ -1142,9 +1145,6 @@ impl WebDomBridge {
             wakeup();
         }
 
-        if scale_changed {
-            self.reapply_all_bounds(scale);
-        }
         self.focus_owned_selection.retain(|_, left| {
             *left -= 1;
             *left > 0
@@ -1227,10 +1227,7 @@ impl WebDomBridge {
 
     pub(crate) fn realign_viewport(&mut self) {
         self.viewport_dirty.set(true);
-        let (scale, scale_changed) = self.sync_viewport();
-        if scale_changed {
-            self.reapply_all_bounds(scale);
-        }
+        self.sync_viewport();
     }
 
     pub(crate) fn destroy(&mut self) {
@@ -1351,17 +1348,11 @@ impl WebDomBridge {
             .find(|el| parse_node_id(el).is_some_and(|id| self.modal_nodes.contains(&id)))
     }
 
-    fn reapply_all_bounds(&mut self, scale: (f64, f64)) {
-        for (id, element) in &self.elements {
-            if let Some(spec) = self.tree.spec(*id) {
-                apply_bounds(element, None, spec.bounds, scale, &mut self.bounds_buf);
-            }
-        }
-    }
-
-    fn sync_viewport(&mut self) -> ((f64, f64), bool) {
+    /// Positions the overlay over the canvas's content box and scales it from egui's physical
+    /// pixels (the canvas backing buffer) to CSS pixels with a single `transform`.
+    fn sync_viewport(&mut self) {
         if !self.activated {
-            return (self.last_scale.unwrap_or((1.0, 1.0)), false);
+            return;
         }
         let raw_dpr = self.window.device_pixel_ratio();
         let dpr = if raw_dpr > 0.0 && raw_dpr.is_finite() {
@@ -1378,13 +1369,20 @@ impl WebDomBridge {
         if !self.viewport_dirty.get()
             && self.last_dpr == dpr
             && self.last_buf_size == buf_size
-            && let Some(scale) = self.last_scale
+            && self.last_scale.is_some()
         {
-            return (scale, false);
+            return;
         }
         self.viewport_dirty.set(false);
         self.last_dpr = dpr;
         self.last_buf_size = buf_size;
+        let Some(style) = self
+            .container
+            .dyn_ref::<HtmlElement>()
+            .map(HtmlElement::style)
+        else {
+            return;
+        };
 
         let next_scale = if let Some(canvas) = &self.canvas {
             let rect = canvas.get_bounding_client_rect();
@@ -1420,23 +1418,6 @@ impl WebDomBridge {
                 rect.height()
             };
 
-            let prev = self.last_canvas_rect;
-            let next_rect = (origin_x, origin_y, content_w, content_h);
-            if prev != Some(next_rect) {
-                self.last_canvas_rect = Some(next_rect);
-                if let Some(html) = self.container.dyn_ref::<HtmlElement>() {
-                    let style = html.style();
-                    if prev.is_none_or(|p| p.0 != origin_x || p.1 != origin_y) {
-                        let _ = set_px(&style, &mut self.bounds_buf, "left", origin_x);
-                        let _ = set_px(&style, &mut self.bounds_buf, "top", origin_y);
-                    }
-                    if prev.is_none_or(|p| p.2 != content_w || p.3 != content_h) {
-                        let _ = set_px(&style, &mut self.bounds_buf, "width", content_w);
-                        let _ = set_px(&style, &mut self.bounds_buf, "height", content_h);
-                    }
-                }
-            }
-
             let buf_w = f64::from(buf_size.0);
             let buf_h = f64::from(buf_size.1);
             let scale_x = if buf_w > 0.0 && content_w > 0.0 {
@@ -1449,22 +1430,42 @@ impl WebDomBridge {
             } else {
                 1.0 / dpr
             };
+
+            // The overlay's own box is in physical pixels; the transform brings it back to
+            // the canvas's content size in CSS pixels.
+            let prev = self.last_canvas_rect;
+            let next_rect = (origin_x, origin_y, content_w / scale_x, content_h / scale_y);
+            if prev != Some(next_rect) {
+                self.last_canvas_rect = Some(next_rect);
+                if prev.is_none_or(|p| p.0 != next_rect.0 || p.1 != next_rect.1) {
+                    let _ = set_px(&style, &mut self.bounds_buf, "left", next_rect.0);
+                    let _ = set_px(&style, &mut self.bounds_buf, "top", next_rect.1);
+                }
+                if prev.is_none_or(|p| p.2 != next_rect.2 || p.3 != next_rect.3) {
+                    let _ = set_px(&style, &mut self.bounds_buf, "width", next_rect.2);
+                    let _ = set_px(&style, &mut self.bounds_buf, "height", next_rect.3);
+                }
+            }
             (scale_x, scale_y)
         } else {
             (1.0 / dpr, 1.0 / dpr)
         };
 
-        let scale_changed = self.last_scale != Some(next_scale);
-        self.last_scale = Some(next_scale);
-        (next_scale, scale_changed)
+        if self.last_scale != Some(next_scale) {
+            self.last_scale = Some(next_scale);
+            if self.canvas.is_none() {
+                // Fill the viewport: its size in physical pixels, scaled back by the transform.
+                let _ = style.set_property("width", &format!("{}%", 100.0 / next_scale.0));
+                let _ = style.set_property("height", &format!("{}%", 100.0 / next_scale.1));
+            }
+            let _ = style.set_property(
+                "transform",
+                &format!("scale({}, {})", next_scale.0, next_scale.1),
+            );
+        }
     }
 
-    fn upsert_node(
-        &mut self,
-        old_spec: Option<&DomNodeSpec>,
-        spec: DomNodeSpec,
-        scale: (f64, f64),
-    ) {
+    fn upsert_node(&mut self, old_spec: Option<&DomNodeSpec>, spec: DomNodeSpec) {
         let id = spec.id;
         let is_active_modal = spec.modal && !spec.disabled;
         if is_active_modal {
@@ -1540,7 +1541,6 @@ impl WebDomBridge {
                 &element,
                 attr_old.and_then(|o| o.bounds),
                 spec.bounds,
-                scale,
                 &mut self.bounds_buf,
             );
         }
@@ -2417,7 +2417,6 @@ fn apply_bounds(
     element: &Element,
     old_bounds: Option<Rect>,
     bounds: Option<Rect>,
-    scale: (f64, f64),
     buf: &mut String,
 ) {
     let Some(html) = element.dyn_ref::<HtmlElement>() else {
@@ -2426,20 +2425,21 @@ fn apply_bounds(
     let style = html.style();
     if let Some(bounds) = bounds {
         if old_bounds.is_none() {
-            // Bounds are canvas-relative. `fixed` resolves against the overlay (its `contain`
-            // makes it the containing block) instead of a bounded ancestor such as an
-            // `egui::Window` region, which `absolute` would add a second time.
+            // Bounds are canvas-relative physical pixels. `fixed` resolves against the overlay
+            // (its `contain` and `transform` make it the containing block) instead of a
+            // bounded ancestor such as an `egui::Window` region, which `absolute` would add a
+            // second time.
             let _ = style.set_property("position", "fixed");
         }
         if old_bounds.is_none_or(|o| o.x0 != bounds.x0 || o.y0 != bounds.y0) {
-            let _ = set_px(&style, buf, "left", bounds.x0 * scale.0);
-            let _ = set_px(&style, buf, "top", bounds.y0 * scale.1);
+            let _ = set_px(&style, buf, "left", bounds.x0);
+            let _ = set_px(&style, buf, "top", bounds.y0);
         }
         let w = bounds.x1 - bounds.x0;
         let h = bounds.y1 - bounds.y0;
         if old_bounds.is_none_or(|o| (o.x1 - o.x0) != w || (o.y1 - o.y0) != h) {
-            let _ = set_px(&style, buf, "width", w.max(0.0) * scale.0);
-            let _ = set_px(&style, buf, "height", h.max(0.0) * scale.1);
+            let _ = set_px(&style, buf, "width", w.max(0.0));
+            let _ = set_px(&style, buf, "height", h.max(0.0));
         }
     } else {
         let _ = style.remove_property("position");
