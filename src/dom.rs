@@ -1534,6 +1534,16 @@ impl WebDomBridge {
                 if prev.is_none_or(|p| p.0 != next_rect.0 || p.1 != next_rect.1) {
                     let _ = set_px(&style, &mut self.bounds_buf, "left", next_rect.0);
                     let _ = set_px(&style, &mut self.bounds_buf, "top", next_rect.1);
+                    // A transformed, filtered or contained ancestor is the containing block of
+                    // a fixed element, so check where the overlay landed and shift it by the
+                    // difference. shortcut: assumes that ancestor is not itself scaled; eframe's
+                    // own pointer mapping is off in that case too.
+                    let placed = self.container.get_bounding_client_rect();
+                    let (dx, dy) = (next_rect.0 - placed.left(), next_rect.1 - placed.top());
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        let _ = set_px(&style, &mut self.bounds_buf, "left", next_rect.0 + dx);
+                        let _ = set_px(&style, &mut self.bounds_buf, "top", next_rect.1 + dy);
+                    }
                 }
                 if prev.is_none_or(|p| p.2 != next_rect.2 || p.3 != next_rect.3) {
                     let _ = set_px(&style, &mut self.bounds_buf, "width", next_rect.2);
