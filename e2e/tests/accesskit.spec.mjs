@@ -753,7 +753,7 @@ test.describe("egui-web-accesskit E2E", () => {
   test("controls are mirrored at their real position on a high-density display", async ({
     browser,
   }) => {
-    // At a device pixel ratio of 2 the canvas buffer is twice its CSS size, so the overlay's
+    // At a device pixel ratio of 2 egui reports bounds in device pixels, so the overlay's
     // transform scales by 0.5. A real click at a mirrored control's centre must reach egui.
     const context = await browser.newContext({ deviceScaleFactor: 2 });
     const page = await context.newPage();
@@ -763,22 +763,14 @@ test.describe("egui-web-accesskit E2E", () => {
     const overlay = page.locator('[data-egui-accesskit="true"]');
     const incBtn = overlay.getByRole("button", { name: "Increment counter" });
     await expect(incBtn).toBeAttached({ timeout: 15000 });
-    const display = await page.evaluate(() => {
-      const canvas = document.getElementById("the_canvas_id");
-      return {
-        dpr: window.devicePixelRatio,
-        bufferRatio: canvas.width / canvas.clientWidth,
-        transform: document.querySelector('[data-egui-accesskit="true"]').style.transform,
-      };
-    });
-    // Chromium's and Firefox's DPR emulation leave the canvas buffer at CSS size while
-    // devicePixelRatio is 2, so eframe itself draws and hit-tests in different places there.
-    // A real display (and WebKit's emulation) keeps them consistent.
-    test.skip(
-      Math.abs(display.bufferRatio - display.dpr) > 0.01,
-      `DPR emulation is inconsistent here (devicePixelRatio ${display.dpr}, buffer ratio ${display.bufferRatio})`
-    );
-    expect(display.transform).toBe("scale(0.5, 0.5)");
+    // The scale follows devicePixelRatio, as eframe's pointer mapping does, even where DPR
+    // emulation leaves the canvas buffer at its CSS size.
+    const display = await page.evaluate(() => ({
+      dpr: window.devicePixelRatio,
+      transform: document.querySelector('[data-egui-accesskit="true"]').style.transform,
+    }));
+    expect(display.dpr).toBe(2);
+    expect(display.transform).toMatch(/^scale\(0\.5(, 0\.5)?\)$/);
 
     await clickWithMouse(page, incBtn);
     await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
