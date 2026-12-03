@@ -1142,6 +1142,47 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  for (const [lost, modal, afterRemoval, afterTab] of [
+    ["root", false, "root", "Before"],
+    ["next", false, "After", "note"],
+    ["body", false, "body", "After"],
+    // Inside a modal dialog, the dialog stands in for the root, and focus never leaves it.
+    ["root", true, "dialog", "Before"],
+    ["next", true, "After", "note"],
+  ]) {
+    test(`removing the focused control moves focus per LostFocus (${lost}${modal ? ", in a dialog" : ""})`, async ({
+      page,
+    }) => {
+      const errors = [];
+      page.on("pageerror", (err) => errors.push(err.message));
+
+      await page.goto(`/?dismiss=1&lost=${lost}${modal ? "&modal=1" : ""}`);
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      const dismiss = overlay.getByRole("button", { name: "Dismiss" });
+      await expect(dismiss).toBeAttached({ timeout: 15000 });
+      // egui reports its root as focused while no widget is; that must not make it a Tab stop.
+      await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
+
+      const focused = () =>
+        page.evaluate(() => {
+          const a = document.activeElement;
+          if (!a || a === document.body) return "body";
+          const root = document.querySelector('[data-egui-accesskit="true"]').firstElementChild;
+          if (a === root) return "root";
+          if (a.hasAttribute("data-ak-top-modal")) return "dialog";
+          return a.getAttribute("aria-label") || (a.tagName === "INPUT" ? "note" : a.tagName);
+        });
+      await dismiss.focus();
+      await page.keyboard.press("Enter");
+      await expect(dismiss).toHaveCount(0);
+      await expect.poll(focused).toBe(afterRemoval);
+      await page.keyboard.press("Tab");
+      await expect.poll(focused).toBe(afterTab);
+      await expect(overlay.locator("[data-ak-placeholder]")).toHaveCount(0);
+      expect(errors).toEqual([]);
+    });
+  }
+
   test("axe-core finds no violations after the demo's stateful controls change", async ({
     page,
   }) => {
