@@ -802,6 +802,8 @@ test.describe("egui-web-accesskit E2E", () => {
 
     const cases = [
       ["content-box", "36px 0 0 48px", [48, 36]],
+      // Same total padding, so neither box moves or resizes: only the content box does.
+      ["content-box", "0 0 36px 48px", [48, 0]],
       ["border-box", "20px 0 0 30px", [30, 20]],
     ];
     for (const [i, [sizing, padding, offset]] of cases.entries()) {
@@ -882,7 +884,7 @@ test.describe("egui-web-accesskit E2E", () => {
     test(`random host layout changes keep the overlay on the canvas content box (DPR ${dpr})`, async ({
       browser,
     }) => {
-      // Padding, border, margin, box-sizing, an ancestor transform and viewport size changes in
+      // Padding, border, margin, box-sizing, an ancestor transform or zoom and viewport changes in
       // random order. After each, with one egui frame, the overlay must cover the content box.
       test.setTimeout(120000);
       const context = await browser.newContext({ deviceScaleFactor: dpr });
@@ -906,6 +908,7 @@ test.describe("egui-web-accesskit E2E", () => {
         () => ["canvas", "margin", `${px()} 0 0 ${px()}`],
         () => ["canvas", "boxSizing", rnd(2) ? "border-box" : "content-box"],
         () => ["body", "transform", rnd(2) ? "translate(0)" : "none"],
+        () => ["body", "zoom", ["1", "1.25", "0.8"][rnd(3)]],
         () => ["body", "margin", `${px()} 0 0 ${px()}`],
         () => ["viewport", "", [900 + rnd(4) * 60, 600 + rnd(4) * 40]],
       ];
@@ -913,13 +916,15 @@ test.describe("egui-web-accesskit E2E", () => {
         page.evaluate(() => {
           const canvas = document.getElementById("the_canvas_id");
           const style = getComputedStyle(canvas);
-          const px = (name) => parseFloat(style[name]) || 0;
           const r = canvas.getBoundingClientRect();
+          // Computed lengths are unzoomed; an ancestor's CSS zoom scales them on screen.
+          const zoom = r.width / canvas.offsetWidth;
+          const px = (name) => (parseFloat(style[name]) || 0) * zoom;
           const want = [
             r.left + px("borderLeftWidth") + px("paddingLeft"),
             r.top + px("borderTopWidth") + px("paddingTop"),
-            canvas.clientWidth - px("paddingLeft") - px("paddingRight"),
-            canvas.clientHeight - px("paddingTop") - px("paddingBottom"),
+            canvas.clientWidth * zoom - px("paddingLeft") - px("paddingRight"),
+            canvas.clientHeight * zoom - px("paddingTop") - px("paddingBottom"),
           ];
           const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
           const got = [o.left, o.top, o.width, o.height];
@@ -952,6 +957,35 @@ test.describe("egui-web-accesskit E2E", () => {
       await context.close();
     });
   }
+
+  test("controls stay aligned under an ancestor's CSS zoom", async ({ page }) => {
+    // An ancestor's zoom multiplies the overlay's own left, top, size and transform, so the
+    // overlay would be scaled twice if it only used on-screen coordinates.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const geometry = () =>
+      page.evaluate(() => {
+        const c = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
+        return [o.left - c.left, o.top - c.top, o.width - c.width, o.height - c.height].map(
+          Math.round
+        );
+      });
+    for (const [i, zoom] of ["1.5", "0.8"].entries()) {
+      await page.evaluate((zoom) => {
+        document.body.style.zoom = zoom;
+        document.body.style.marginLeft = "20px";
+      }, zoom);
+      await expect.poll(geometry).toEqual([0, 0, 0, 0]);
+      await clickWithMouse(page, incBtn);
+      await expect(overlay.getByText(`Button clicked ${i + 1} times`)).toBeAttached();
+    }
+    expect(errors).toEqual([]);
+  });
 
   test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
     const errors = [];
