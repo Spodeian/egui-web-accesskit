@@ -678,7 +678,26 @@ impl TreeChangeHandler for DeltaCollector<'_> {
     }
 
     fn node_updated(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>) {
-        if should_skip_node(new_node) {
+        let (was_skipped, is_skipped) = (should_skip_node(old_node), should_skip_node(new_node));
+        if was_skipped != is_skipped {
+            // A role change to or from `TextRun` adds or drops the node's element without its
+            // parent's child ids changing, so emit the add/remove and re-place the siblings.
+            let id = new_node.locate().0;
+            if is_skipped {
+                if self.specs.remove(&id).is_some() {
+                    self.delta.removals.push(id);
+                }
+            } else {
+                self.node_added(new_node);
+            }
+            if let Some(parent) = new_node.parent() {
+                self.delta
+                    .children_ops
+                    .push((parent.locate().0, collect_dom_children(&parent)));
+            }
+            return;
+        }
+        if is_skipped {
             return;
         }
         let new_spec = map_node(new_node);
@@ -849,6 +868,134 @@ mod tests {
             parent: label_id,
             children: vec![icon_id],
         }));
+    }
+
+    /// Replays the emitted `DomOp`s onto a model DOM over random full-tree updates (nodes added,
+    /// removed, moved and changing role) and checks it matches the tree after every update.
+    #[test]
+    fn dom_ops_keep_a_model_dom_in_sync_with_random_tree_updates() {
+        const ROLES: [Role; 9] = [
+            Role::Group,
+            Role::Label,
+            Role::Button,
+            Role::ListBox,
+            Role::ListBoxOption,
+            Role::TextInput,
+            Role::Window,
+            Role::Heading,
+            Role::TextRun,
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+
+        for _run in 0..200 {
+            let mut bridge = TreeBridge::new();
+            let mut model: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for step in 0..25 {
+                // Random tree over ids 2..=13 under root 1; TextRun only as a leaf, like egui.
+                let root_id = NodeId(1);
+                let count = 1 + next(12);
+                let mut ids: Vec<u64> = (2..=13).collect();
+                for i in (1..ids.len()).rev() {
+                    ids.swap(i, next(i + 1));
+                }
+                let ids: Vec<NodeId> = ids[..count].iter().map(|&n| NodeId(n)).collect();
+                let mut roles = HashMap::new();
+                let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    let parents: Vec<NodeId> = std::iter::once(root_id)
+                        .chain(ids[..i].iter().copied())
+                        .filter(|p| roles.get(p) != Some(&Role::TextRun))
+                        .collect();
+                    let parent = parents[next(parents.len())];
+                    children.entry(parent).or_default().push(id);
+                    roles.insert(id, ROLES[next(ROLES.len())]);
+                }
+                // A node that got children cannot stay a TextRun leaf.
+                for (id, role) in roles.iter_mut() {
+                    if *role == Role::TextRun && children.contains_key(id) {
+                        *role = Role::Group;
+                    }
+                }
+                let mut nodes = Vec::new();
+                let mut root = AccessKitNode::new(Role::Window);
+                root.set_children(children.get(&root_id).cloned().unwrap_or_default());
+                nodes.push((root_id, root));
+                for &id in &ids {
+                    let mut node = AccessKitNode::new(roles[&id]);
+                    node.set_children(children.get(&id).cloned().unwrap_or_default());
+                    if roles[&id] == Role::TextRun {
+                        // AccessKit requires a text run's value and character lengths.
+                        node.set_value("ab");
+                        node.set_character_lengths([1, 1]);
+                    }
+                    if next(3) == 0 {
+                        node.set_label(format!("n{}", id.0));
+                    }
+                    if roles[&id] == Role::Label && next(2) == 0 {
+                        node.set_url("https://example.com");
+                    }
+                    if roles[&id] == Role::Button && next(2) == 0 {
+                        node.set_toggled(Toggled::True);
+                    }
+                    nodes.push((id, node));
+                }
+
+                let ops = bridge.apply_update(TreeUpdate {
+                    nodes,
+                    tree: Some(AccessKitTreeInfo::new(root_id)),
+                    tree_id: TreeId::ROOT,
+                    focus: root_id,
+                });
+                for op in ops {
+                    match op {
+                        DomOp::Upsert(spec) => {
+                            model.entry(spec.id).or_default();
+                        }
+                        DomOp::SetChildren { parent, children } => {
+                            assert!(
+                                model.contains_key(&parent),
+                                "children for unknown {parent:?}"
+                            );
+                            for child in &children {
+                                assert!(model.contains_key(child), "unknown child {child:?}");
+                            }
+                            model.insert(parent, children);
+                        }
+                        DomOp::Remove(id) => {
+                            model.remove(&id);
+                        }
+                        DomOp::SetFocus(_) => {}
+                    }
+                }
+
+                // Expected DOM: every non-TextRun node, with its non-TextRun children.
+                let mut expected: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for id in std::iter::once(root_id).chain(ids.iter().copied()) {
+                    if roles.get(&id) == Some(&Role::TextRun) {
+                        continue;
+                    }
+                    let kids = children.get(&id).cloned().unwrap_or_default();
+                    let kids = kids
+                        .into_iter()
+                        .filter(|k| roles.get(k) != Some(&Role::TextRun))
+                        .collect();
+                    expected.insert(id, kids);
+                }
+                assert_eq!(model, expected, "run {_run} step {step}");
+                let spec_ids: std::collections::HashSet<_> = bridge.specs.keys().copied().collect();
+                let expected_ids: std::collections::HashSet<_> = expected.keys().copied().collect();
+                assert_eq!(
+                    spec_ids, expected_ids,
+                    "stale specs at run {_run} step {step}"
+                );
+            }
+        }
     }
 
     fn find_upsert(ops: &[DomOp], pred: impl Fn(&DomNodeSpec) -> bool) -> &DomNodeSpec {
