@@ -1019,4 +1019,77 @@ test.describe("egui-web-accesskit E2E", () => {
 
     expect(errors).toEqual([]);
   });
+  test("incremental DOM updates match a fresh build across random UI changes", async ({
+    browser,
+  }) => {
+    // A canonical, style-free snapshot of the mirror: structure, tags, roles, ARIA state, text.
+    const snapshot = (page) =>
+      page.evaluate(() => {
+        const ATTRS = [
+          "role",
+          "aria-label",
+          "aria-checked",
+          "aria-pressed",
+          "aria-selected",
+          "aria-expanded",
+          "aria-controls",
+          "aria-level",
+          "aria-disabled",
+          "aria-modal",
+          "href",
+          "type",
+          "disabled",
+          "tabindex",
+          "data-accesskit-id",
+        ];
+        const walk = (el) => {
+          const out = { tag: el.tagName };
+          for (const name of ATTRS) if (el.hasAttribute(name)) out[name] = el.getAttribute(name);
+          const text = [...el.childNodes]
+            .filter((n) => n.nodeType === Node.TEXT_NODE)
+            .map((n) => n.textContent)
+            .join("");
+          if (text) out.text = text;
+          if (el.type === "checkbox" || el.type === "radio") out.checked = el.checked;
+          const children = [...el.children].filter((c) => c.hasAttribute("data-accesskit-id"));
+          if (children.length) out.children = children.map(walk);
+          return out;
+        };
+        const root = document.querySelector('[data-egui-accesskit="true"]');
+        return [...root.children].filter((c) => c.hasAttribute("data-accesskit-id")).map(walk);
+      });
+    const showStep = async (page, step) => {
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      await expect(overlay.getByText(`Fuzz step ${step}`, { exact: true })).toBeAttached({
+        timeout: 15000,
+      });
+      // Let egui's multi-pass layout settle before reading the mirror.
+      for (let i = 0; i < 4; i++) await settleFrames(page);
+    };
+
+    const incremental = await browser.newPage();
+    await incremental.goto("/?fuzz=1#step=0");
+    await showStep(incremental, 0);
+    let step = 0;
+    // FUZZ_CHECKPOINTS="10,50,200" runs a longer sequence locally.
+    const checkpoints = (process.env.FUZZ_CHECKPOINTS ?? "6,14,23,35,48,62,77")
+      .split(",")
+      .map(Number);
+    test.setTimeout(Math.max(240_000, Math.max(...checkpoints) * 3_000));
+    for (const checkpoint of checkpoints) {
+      while (step < checkpoint) {
+        step += 1;
+        await incremental.evaluate((s) => {
+          location.hash = `step=${s}`;
+        }, step);
+        await showStep(incremental, step);
+      }
+      const fresh = await browser.newPage();
+      await fresh.goto(`/?fuzz=1&step=${checkpoint}`);
+      await showStep(fresh, checkpoint);
+      expect(await snapshot(incremental), `step ${checkpoint}`).toEqual(await snapshot(fresh));
+      await fresh.close();
+    }
+    await incremental.close();
+  });
 });
