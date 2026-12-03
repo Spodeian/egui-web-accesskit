@@ -2390,7 +2390,13 @@ fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
                     // plaintext while the character count matches. Setting the value moves the
                     // caret to the end, so restore the selection by character index: a raw
                     // emoji is two UTF-16 units but its mask is one.
-                    let selection = selection_fields(element);
+                    // Only a focused field's selection needs restoring, and WebKit focuses a
+                    // field when `setSelectionRange` is called with nothing else focused.
+                    let focused = element
+                        .owner_document()
+                        .and_then(|doc| active_element_for(element.as_ref(), &doc))
+                        .is_some_and(|active| active == *element);
+                    let selection = focused.then(|| selection_fields(element)).flatten();
                     input_el.set_value(&masked);
                     if let Some((Some(start), Some(end), dir)) = selection {
                         let to_mask = |offset: u32| {

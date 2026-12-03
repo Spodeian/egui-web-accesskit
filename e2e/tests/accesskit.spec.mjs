@@ -527,6 +527,10 @@ test.describe("egui-web-accesskit E2E", () => {
 
     const pwBox = overlay.getByLabel("Password:");
     await expect(pwBox).toHaveAttribute("type", "password");
+    // Mirroring the masked value must not move focus into the field (WebKit focuses an input on
+    // `setSelectionRange` when nothing else has focus).
+    await settleFrames(page);
+    await expect(pwBox).not.toBeFocused();
     const domValue = await pwBox.inputValue();
     expect(domValue).toMatch(/^\*+$/);
     expect(domValue.length).toBe(6);
