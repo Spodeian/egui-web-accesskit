@@ -1,6 +1,6 @@
 [package]
 name = "egui-web-accesskit"
-version = "0.36.4"
+version = "0.36.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/Spodeian/egui-web-accesskit"
 keywords = ["egui", "accesskit", "accessibility", "wasm", "web"]
 categories = ["accessibility", "gui", "wasm"]
-exclude = ["/.github", "/e2e", "/examples"]
+exclude = ["/.cargo", "/.github", "/e2e", "/examples"]
 
 [package.metadata.docs.rs]
 default-target = "wasm32-unknown-unknown"
