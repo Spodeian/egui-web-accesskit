@@ -1142,17 +1142,19 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
-  for (const [control, lost, modal, afterLoss, afterTab] of [
-    ["Dismiss", "root", false, "root", "Before"],
-    ["Dismiss", "next", false, "After", "Disable me"],
-    ["Dismiss", "body", false, "body", "After"],
+  // From the root region, Tab and Shift+Tab reach the first and last control, as egui gives them
+  // with nothing focused. `null`: the browser decides.
+  for (const [control, lost, modal, afterLoss, afterTab, afterShiftTab] of [
+    ["Dismiss", "root", false, "root", "Before", "note"],
+    ["Dismiss", "next", false, "After", "Disable me", "Before"],
+    ["Dismiss", "body", false, "body", "After", null],
     // Inside a modal dialog, the dialog stands in for the root, and focus never leaves it.
-    ["Dismiss", "root", true, "dialog", "Before"],
-    ["Dismiss", "next", true, "After", "Disable me"],
+    ["Dismiss", "root", true, "dialog", "Before", "note"],
+    ["Dismiss", "next", true, "After", "Disable me", "Before"],
     // egui drops focus from a disabled widget as from a removed one.
-    ["Disable me", "root", false, "root", "Before"],
-    ["Disable me", "next", false, "Last", "note"],
-    ["Disable me", "body", false, "body", "Last"],
+    ["Disable me", "root", false, "root", "Before", "note"],
+    ["Disable me", "next", false, "Last", "note", "After"],
+    ["Disable me", "body", false, "body", "Last", null],
   ]) {
     test(`focus follows LostFocus (${lost}) when the focused control is ${control === "Dismiss" ? "removed" : "disabled"}${modal ? " in a dialog" : ""}`, async ({
       page,
@@ -1160,13 +1162,8 @@ test.describe("egui-web-accesskit E2E", () => {
       const errors = [];
       page.on("pageerror", (err) => errors.push(err.message));
 
-      await page.goto(`/?dismiss=1&lost=${lost}${modal ? "&modal=1" : ""}`);
       const overlay = page.locator('[data-egui-accesskit="true"]');
       const target = overlay.getByRole("button", { name: control });
-      await expect(target).toBeAttached({ timeout: 15000 });
-      // egui reports its root as focused while no widget is; that must not make it a Tab stop.
-      await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
-
       const focused = () =>
         page.evaluate(() => {
           const a = document.activeElement;
@@ -1176,14 +1173,25 @@ test.describe("egui-web-accesskit E2E", () => {
           if (a.hasAttribute("data-ak-top-modal")) return "dialog";
           return a.getAttribute("aria-label") || (a.tagName === "INPUT" ? "note" : a.tagName);
         });
-      await target.focus();
-      await page.keyboard.press("Enter");
-      if (control === "Dismiss") await expect(target).toHaveCount(0);
-      else await expect(target).toBeDisabled();
-      await expect.poll(focused).toBe(afterLoss);
-      await page.keyboard.press("Tab");
-      await expect.poll(focused).toBe(afterTab);
-      await expect(overlay.locator("[data-ak-placeholder]")).toHaveCount(0);
+
+      for (const [key, expected] of [
+        ["Tab", afterTab],
+        ["Shift+Tab", afterShiftTab],
+      ]) {
+        if (!expected) continue;
+        await page.goto(`/?dismiss=1&lost=${lost}${modal ? "&modal=1" : ""}`);
+        await expect(target).toBeAttached({ timeout: 15000 });
+        // egui reports its root as focused while no widget is; that must not make it a Tab stop.
+        await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
+        await target.focus();
+        await page.keyboard.press("Enter");
+        if (control === "Dismiss") await expect(target).toHaveCount(0);
+        else await expect(target).toBeDisabled();
+        await expect.poll(focused).toBe(afterLoss);
+        await page.keyboard.press(key);
+        await expect.poll(focused).toBe(expected);
+        await expect(overlay.locator("[data-ak-placeholder]")).toHaveCount(0);
+      }
       expect(errors).toEqual([]);
     });
   }
