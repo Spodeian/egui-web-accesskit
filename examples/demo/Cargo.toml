@@ -17,6 +17,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
 ] }
 egui = "0.37.0"
 egui-web-accesskit = { path = "../.." }
+egui-focus-recovery = { git = "https://github.com/Spodeian/egui-focus-recovery", branch = "main" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
