@@ -10,7 +10,7 @@ The crate versions mirror `egui`'s minor version:
 ## Unreleased
 
 ### Added
-- `WebAccessKitConfig::lost_focus` (set with `WebAccessKitConfig::with_lost_focus(LostFocus)` when building the plugin): where keyboard focus goes when egui removes or disables the control that has it, for example a button that hides or disables itself when activated from the keyboard. Focus used to fall to `document.body`, leaving screen readers with no focused element. The default, `LostFocus::Root`, matches native egui, which reports its root as focused once the focused widget is gone or disabled: the app's root region takes focus, and Tab and Shift+Tab from it reach its first and last control, as egui gives them with nothing focused. `LostFocus::NextControl` focuses the control after the removed one and tells egui; `LostFocus::Body` keeps the browser's behaviour. `WebAccessKitPlugin::from_canvas_with_config` takes the same config for a canvas element (for example inside a Shadow DOM), which `from_canvas` could not. The demo's `?dismiss=1` page and end-to-end tests cover all three.
+- `WebAccessKitPlugin::from_canvas_with_config`: `from_canvas` with a `WebAccessKitConfig`, so a canvas element (for example inside a Shadow DOM) can be set up lazily.
 - Demo: a reload-based screen reader mirror toggle (`?bridge=off`, and a button that reloads the page with the opposite setting). egui keeps one plugin per type, so a torn-down bridge cannot be re-added in place.
 - Demo: a section heading whose level toggles between 2 and 3, with an end-to-end test that focus stays on the control that changes it.
 - Unit tests for the wasm32-only helpers in `src/dom.rs` (`wasm-bindgen-test`), run by CI.
@@ -31,6 +31,7 @@ The crate versions mirror `egui`'s minor version:
 - Demo wasm: 5.69 MB to 4.23 MB raw, and 1.76 MB to 1.56 MB gzipped. The JS glue is not minified, because trunk's subresource-integrity hash would break.
 
 ### Fixed
+- Focus fell to `document.body` when egui removed or disabled the focused control (for example a button that hides or disables itself when activated from the keyboard), leaving screen readers with no focused element. The bridge now follows egui, which reports its root as focused then: the app's root region takes focus (inside an open modal dialog, the dialog), and Tab and Shift+Tab from it reach the first and last control, as egui gives them with nothing focused. The bridge also now follows a focus change egui makes in the same update that removes the focused control, so a plugin that moves focus to the next control, such as `egui-focus-recovery`, works on the web too. The demo's `?dismiss=1` page and end-to-end tests cover removal, disabling and the modal case.
 - Keyboard activation of a dialog trigger (Enter or Space) no longer drops DOM focus to `document.body`. The modal's `inert` background is applied to the focused trigger, so the bridge now moves focus into the dialog, traps `Tab` / `Shift+Tab` inside it, and restores focus to the trigger on close.
 - Typing and Backspace in text fields no longer rewrite `aria-label` on every keystroke, which screen readers announced again (for example as "blank" once the field was empty).
 - Password fields no longer expose three mask glyphs per character. The DOM mask is now ASCII `*`, which Chromium exposes as one glyph per character.
