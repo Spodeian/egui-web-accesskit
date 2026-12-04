@@ -32,14 +32,30 @@
 //! # Shadow DOM & Manual Teardown
 //!
 //! - When `<canvas>` lives inside a `ShadowRoot`, construct the plugin with
-//!   `WebAccessKitPlugin::from_canvas(canvas)` on `wasm32`.
+//!   `WebAccessKitPlugin::from_canvas(canvas)` on `wasm32`, or
+//!   `WebAccessKitPlugin::from_canvas_with_config(canvas, config)` to pass a
+//!   [`WebAccessKitConfig`].
 //! - When tearing down an `egui::Context` outside `eframe::WebRunner::destroy` (or on earlier
 //!   `egui` versions without `Plugin::on_exit`), call [`WebAccessKitPlugin::teardown`] to detach
 //!   all DOM listeners and break the repaint-wakeup reference cycle.
+//!
+//! # Lazy Activation
+//!
+//! [`WebAccessKitPlugin::new_lazy`] (or [`WebAccessKitConfig::with_lazy`]) defers building the
+//! AccessKit tree until a screen reader user activates an invisible toggle button, or until
+//! [`WebAccessKitPlugin::activate`] is called.
+//!
+//! # Related Crates
+//!
+//! [`egui-focus-recovery`](https://docs.rs/egui-focus-recovery/0.35) moves keyboard focus to the
+//! next control when `egui` removes or disables the focused one; this bridge follows that focus.
 
 #![warn(missing_docs)]
 
 pub mod mapper;
+
+mod attrs;
+mod focus;
 
 #[cfg(target_arch = "wasm32")]
 mod dom;
@@ -136,7 +152,18 @@ impl WebAccessKitPlugin {
     /// Creates a plugin bound directly to a `<canvas>` element (works inside a Shadow DOM).
     #[cfg(target_arch = "wasm32")]
     pub fn from_canvas(canvas: web_sys::HtmlCanvasElement) -> Self {
-        let plugin = Self::new(canvas.id());
+        let config = WebAccessKitConfig::new(canvas.id());
+        Self::from_canvas_with_config(canvas, config)
+    }
+
+    /// Creates a plugin bound directly to a `<canvas>` element, with an explicit
+    /// [`WebAccessKitConfig`]. The element is used instead of `config.canvas_id`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_canvas_with_config(
+        canvas: web_sys::HtmlCanvasElement,
+        config: WebAccessKitConfig,
+    ) -> Self {
+        let plugin = Self::with_config(config);
         dom::stash_pending_canvas(plugin.bridge_id, canvas);
         plugin
     }
