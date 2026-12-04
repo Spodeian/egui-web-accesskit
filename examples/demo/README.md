@@ -22,6 +22,8 @@ cargo install trunk
   trunk build
   ```
 
+- **Fuzz mode (`?fuzz=1`):** replaces the demo with a deterministic random UI for the step in `#step=N` or `?step=N`: nested containers whose AccessKit roles change, and labels, buttons, checkboxes, links, text fields, sliders, collapsing sections and combo boxes. The E2E suite steps one page through many UI changes and checks its mirror matches a page loaded straight at the last step.
+- **Window mode (`?window=1`):** adds a floating `egui::Window` with a "Window action" button, used by the E2E suite to check that controls inside a window are mirrored at their real position.
 - **Teardown mode (`?teardown=1`):** unmounts the mirror with `WebAccessKitPlugin::teardown` a few frames after startup, used by the E2E suite.
 
 > The demo is browser-only. Its egui and bridge dependencies are restricted to `wasm32`, so `cargo run` on a desktop target only prints an explanation and exits. The bridge itself is a no-op on native targets, so there is nothing to see there.

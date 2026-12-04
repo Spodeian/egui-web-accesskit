@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 use eframe::egui;
 #[cfg(target_arch = "wasm32")]
-use egui_web_accesskit::WebAccessKitPlugin;
+use egui_web_accesskit::{WebAccessKitConfig, WebAccessKitPlugin};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,12 @@ struct DemoApp {
     mirror_on: bool,
     /// Level of the "Section heading" (2 or 3). Changing it recreates the heading's element.
     section_level: u8,
+    /// Shows a floating `egui::Window` (set by `?window=1`), whose controls mirror inside a
+    /// positioned region.
+    show_window: bool,
+    window_clicks: u32,
+    /// Renders a deterministic random UI for a step number instead of the demo (`?fuzz=1`).
+    fuzz: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -94,6 +100,9 @@ impl Default for DemoApp {
             torn_down: false,
             mirror_on: true,
             section_level: 2,
+            show_window: false,
+            window_clicks: 0,
+            fuzz: false,
         }
     }
 }
@@ -110,6 +119,12 @@ impl eframe::App for DemoApp {
                 self.teardown_frames = Some(frames - 1);
                 ui.ctx().request_repaint();
             }
+        }
+        if self.fuzz {
+            egui::CentralPanel::default().show(ui, fuzz::show);
+            // The step comes from the URL hash, which egui does not see change.
+            ui.ctx().request_repaint();
+            return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
             let heading = ui.heading("egui-web-accesskit demo");
@@ -241,6 +256,13 @@ impl eframe::App for DemoApp {
                             .labelled_by(label.id);
                         ui.label(format!("Secret length: {}", self.secret.chars().count()));
                     });
+                    // Position-sensitive, so tests can tell where an edit landed without the
+                    // demo revealing the password.
+                    let checksum: u64 = (1u64..)
+                        .zip(self.secret.chars())
+                        .map(|(i, c)| i * u64::from(c))
+                        .sum();
+                    ui.label(format!("Secret checksum: {checksum}"));
                 });
 
                 egui::ScrollArea::vertical()
@@ -373,6 +395,17 @@ impl eframe::App for DemoApp {
                 });
             }
         });
+
+        if self.show_window {
+            egui::Window::new("Tools")
+                .default_pos([420.0, 260.0])
+                .show(ui.ctx(), |ui| {
+                    if ui.button("Window action").clicked() {
+                        self.window_clicks += 1;
+                    }
+                    ui.label(format!("Window clicked {} times", self.window_clicks));
+                });
+        }
     }
 }
 
@@ -413,6 +446,10 @@ fn main() {
         let lazy_mode = search.contains("lazy=1");
         let teardown_mode = search.contains("teardown=1");
         let mirror_on = !search.contains("bridge=off");
+        let show_window = search.contains("window=1");
+        let fuzz = search.contains("fuzz=1");
+        let dismiss = search.contains("dismiss=1");
+        let config = WebAccessKitConfig::new("the_canvas_id").with_lazy(lazy_mode);
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -431,11 +468,9 @@ fn main() {
             shadow
                 .append_child(&canvas)
                 .expect("append canvas to shadow root");
-            WebAccessKitPlugin::from_canvas(canvas.clone())
-        } else if lazy_mode {
-            WebAccessKitPlugin::new_lazy("the_canvas_id")
+            WebAccessKitPlugin::from_canvas_with_config(canvas.clone(), config)
         } else {
-            WebAccessKitPlugin::new("the_canvas_id")
+            WebAccessKitPlugin::with_config(config)
         };
 
         let web_options = eframe::WebOptions::default();
@@ -447,8 +482,20 @@ fn main() {
                     if mirror_on {
                         cc.egui_ctx.add_plugin(plugin);
                     }
+                    if search.contains("recover=1") {
+                        cc.egui_ctx
+                            .add_plugin(egui_focus_recovery::FocusRecoveryPlugin::default());
+                    }
+                    if dismiss {
+                        return Ok(Box::new(DismissApp {
+                            in_modal: search.contains("modal=1"),
+                            ..DismissApp::default()
+                        }));
+                    }
                     let mut app = DemoApp {
                         mirror_on,
+                        show_window,
+                        fuzz,
                         ..DemoApp::default()
                     };
                     if teardown_mode {
@@ -460,4 +507,222 @@ fn main() {
             .await
             .expect("failed to start eframe");
     });
+}
+
+/// `?dismiss=1`: controls that remove or disable themselves when activated, among others, for the
+/// end-to-end tests of where focus goes then (`&modal=1` puts the controls in a modal dialog, and
+/// `&recover=1` adds `egui-focus-recovery`, which moves focus to the next control).
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct DismissApp {
+    in_modal: bool,
+    dismissed: bool,
+    disabled: bool,
+    presses: u32,
+    note: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl eframe::App for DismissApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.in_modal {
+            egui::CentralPanel::default().show(ui, |ui| ui.label("Behind the dialog"));
+            egui::Modal::new(ui.make_persistent_id("dismiss_modal")).show(ui.ctx(), |ui| {
+                let dialog_id = ui.response().id;
+                ui.ctx().accesskit_node_builder(dialog_id, |node| {
+                    node.set_role(egui::accesskit::Role::Dialog);
+                    node.set_label("Dismiss dialog");
+                    node.set_modal();
+                });
+                self.controls(ui);
+            });
+        } else {
+            egui::CentralPanel::default().show(ui, |ui| self.controls(ui));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DismissApp {
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Before").clicked() {
+            self.presses += 1;
+        }
+        // Its own id scope, so the controls after it keep their ids once it is gone.
+        if !self.dismissed
+            && ui
+                .push_id("dismiss", |ui| ui.button("Dismiss"))
+                .inner
+                .clicked()
+        {
+            self.dismissed = true;
+        }
+        if ui.button("After").clicked() {
+            self.presses += 1;
+        }
+        if ui
+            .add_enabled(!self.disabled, egui::Button::new("Disable me"))
+            .clicked()
+        {
+            self.disabled = true;
+        }
+        if ui.button("Last").clicked() {
+            self.presses += 1;
+        }
+        ui.label(format!("Pressed {} times", self.presses));
+        ui.text_edit_singleline(&mut self.note);
+    }
+}
+
+/// `?fuzz=1`: a deterministic random UI for a step number, so the end-to-end suite can check
+/// that a page stepped through many UI changes mirrors the same DOM as one loaded straight at
+/// the last step. The step is read from `#step=N` (changed in place) or `?step=N` (fresh load).
+#[cfg(target_arch = "wasm32")]
+mod fuzz {
+    use eframe::egui::{self, accesskit::Role};
+
+    /// Widget slots; each one's parent, kind, role and visibility depend only on `(slot, step)`.
+    const SLOTS: u64 = 36;
+
+    const CONTAINER_ROLES: [Option<Role>; 9] = [
+        None,
+        Some(Role::Group),
+        Some(Role::ListBox),
+        Some(Role::TabList),
+        Some(Role::Menu),
+        Some(Role::Grid),
+        Some(Role::Row),
+        Some(Role::Tree),
+        Some(Role::List),
+    ];
+
+    const ITEM_ROLES: [Option<Role>; 7] = [
+        None,
+        Some(Role::Tab),
+        Some(Role::ListBoxOption),
+        Some(Role::MenuItem),
+        Some(Role::Cell),
+        Some(Role::TreeItem),
+        Some(Role::ListItem),
+    ];
+
+    /// SplitMix64-style mixing: a stable pseudo-random value for `(a, b)`.
+    fn mix(a: u64, b: u64) -> u64 {
+        let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn step() -> u64 {
+        let location = web_sys::window().map(|w| w.location());
+        let read = |s: String| {
+            s.split(['#', '?', '&'])
+                .find_map(|part| part.strip_prefix("step="))
+                .and_then(|v| v.parse().ok())
+        };
+        let hash = location.as_ref().and_then(|l| l.hash().ok());
+        let search = location.as_ref().and_then(|l| l.search().ok());
+        hash.and_then(read)
+            .or_else(|| search.and_then(read))
+            .unwrap_or(0)
+    }
+
+    pub fn show(ui: &mut egui::Ui) {
+        let step = step();
+        ui.label(format!("Fuzz step {step}"));
+        children(ui, None, step);
+    }
+
+    fn parent(slot: u64, step: u64) -> Option<u64> {
+        // Re-parent every few steps; a parent always has a lower slot, so there are no cycles.
+        (slot > 0 && !mix(slot, step / 7).is_multiple_of(3))
+            .then(|| mix(slot + 100, step / 7) % slot)
+    }
+
+    fn visible(slot: u64, step: u64) -> bool {
+        !mix(slot + 200, step / (2 + slot % 5)).is_multiple_of(4)
+    }
+
+    fn children(ui: &mut egui::Ui, of: Option<u64>, step: u64) {
+        for slot in 0..SLOTS {
+            if parent(slot, step) == of && visible(slot, step) {
+                widget(ui, slot, step);
+            }
+        }
+    }
+
+    fn widget(ui: &mut egui::Ui, slot: u64, step: u64) {
+        let kind = mix(slot + 300, step / 11) % 14;
+        let role_pick = mix(slot + 400, step / 5);
+        let flag = (step / 3 + slot).is_multiple_of(2);
+        let response = match kind {
+            0 => ui.label(format!("Label {slot}")),
+            1 => ui.button(format!("Button {slot}")),
+            2 => {
+                let mut checked = flag;
+                ui.checkbox(&mut checked, format!("Check {slot}"))
+            }
+            3 => ui.heading(format!("Heading {slot}")),
+            // A new tab, so activating a link never navigates the page under test away.
+            4 => ui.add(
+                egui::Hyperlink::from_label_and_url(
+                    format!("Link {slot}"),
+                    format!("https://example.com/{slot}"),
+                )
+                .open_in_new_tab(true),
+            ),
+            5 => ui.selectable_label(flag, format!("Select {slot}")),
+            6 => ui.radio(flag, format!("Radio {slot}")),
+            9 => {
+                let mut text = format!("text {}", step % 5);
+                ui.text_edit_singleline(&mut text)
+            }
+            10 => {
+                let mut secret = "*".repeat((step % 4) as usize);
+                ui.add(egui::TextEdit::singleline(&mut secret).password(true))
+            }
+            11 => {
+                let mut value = (step % 10) as f32;
+                ui.add(egui::Slider::new(&mut value, 0.0..=10.0).text(format!("Slider {slot}")))
+            }
+            12 => {
+                egui::CollapsingHeader::new(format!("Section {slot}"))
+                    .id_salt(("fuzz-section", slot))
+                    .default_open(true)
+                    .show(ui, |ui| children(ui, Some(slot), step));
+                return;
+            }
+            13 => {
+                let mut selected = (step % 3) as usize;
+                egui::ComboBox::from_id_salt(("fuzz-combo", slot)).show_index(
+                    ui,
+                    &mut selected,
+                    3,
+                    |i| ["A", "B", "C"][i],
+                )
+            }
+            _ => {
+                let role = CONTAINER_ROLES[(role_pick % 9) as usize];
+                let horizontal = kind == 8;
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("fuzz", slot)), |ui| {
+                    if let Some(role) = role {
+                        ui.ctx()
+                            .accesskit_node_builder(ui.unique_id(), |node| node.set_role(role));
+                    }
+                    ui.label(format!("Container {slot}"));
+                    if horizontal {
+                        ui.horizontal(|ui| children(ui, Some(slot), step));
+                    } else {
+                        children(ui, Some(slot), step);
+                    }
+                });
+                return;
+            }
+        };
+        if let Some(role) = ITEM_ROLES[(role_pick % 7) as usize] {
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_role(role));
+        }
+    }
 }

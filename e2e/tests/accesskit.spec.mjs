@@ -4,7 +4,15 @@ import { expect, test } from "@playwright/test";
 /** Clicks an element with a real mouse press at its centre, as a sighted user would. */
 async function clickWithMouse(page, locator) {
   await locator.scrollIntoViewIfNeeded();
-  const box = await locator.boundingBox();
+  // egui lays out new windows over a few frames, so wait until the box stops moving.
+  let box = await locator.boundingBox();
+  for (let i = 0; i < 20; i++) {
+    await locator.page().evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+    const next = await locator.boundingBox();
+    const same = box && next && ["x", "y", "width", "height"].every((k) => box[k] === next[k]);
+    box = next;
+    if (same) break;
+  }
   if (!box) throw new Error("element has no bounding box to click");
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
 }
@@ -14,6 +22,50 @@ async function settleFrames(page) {
   await page.evaluate(
     () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
   );
+}
+
+/** Structural rules any mirror state must satisfy; returns the violations found. */
+function mirrorProblems(page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('[data-egui-accesskit="true"]');
+    const problems = [];
+    const seen = new Set();
+    for (const el of root.querySelectorAll("[data-accesskit-id]")) {
+      if (seen.has(el.id)) problems.push(`duplicate id ${el.id}`);
+      seen.add(el.id);
+      const leaf = el.parentElement?.closest("button, input, textarea, a");
+      if (leaf && root.contains(leaf)) problems.push(`${el.id} is nested in leaf ${leaf.id}`);
+      for (const ref of [
+        "aria-controls",
+        "aria-describedby",
+        "aria-errormessage",
+        "aria-activedescendant",
+      ]) {
+        for (const id of (el.getAttribute(ref) ?? "").split(" ").filter(Boolean)) {
+          if (!document.getElementById(id)) problems.push(`${el.id} ${ref} -> missing ${id}`);
+        }
+      }
+      const toggles = ["aria-pressed", "aria-checked", "aria-selected"].filter((a) =>
+        el.hasAttribute(a)
+      );
+      if (toggles.length > 1) problems.push(`${el.id} has ${toggles.join(" and ")}`);
+      const ownText = [...el.childNodes].some(
+        (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim()
+      );
+      if (ownText && el.querySelector("[data-accesskit-id]")) {
+        problems.push(`${el.id} mixes its own text with mirrored children`);
+      }
+    }
+    return problems;
+  });
+}
+
+/** Collects page errors and console errors (a wasm panic surfaces as a page error). */
+function collectErrors(page, errors) {
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
 }
 
 test.describe("egui-web-accesskit E2E", () => {
@@ -457,6 +509,54 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  test("keyboard edits inside a masked password reach egui at the caret", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const pwBox = overlay.getByLabel("Password:");
+    await expect(pwBox).toBeAttached({ timeout: 15000 });
+
+    // The demo shows a position-sensitive checksum, so a wrong edit position is visible
+    // without revealing the password.
+    const checksum = (s) => [...s].reduce((sum, ch, i) => sum + (i + 1) * ch.codePointAt(0), 0);
+    const expectSecret = async (secret) => {
+      await expect(overlay.getByText(`Secret checksum: ${checksum(secret)}`)).toBeAttached();
+      await expect(pwBox).toHaveValue("*".repeat([...secret].length));
+    };
+    const select = (start, end = start) =>
+      pwBox.evaluate(
+        (el, [s, e]) => {
+          el.focus();
+          el.setSelectionRange(s, e);
+        },
+        [start, end]
+      );
+
+    await expectSecret("s3cr3t");
+    // `*` typed after the first character, inside a run of `*` masks.
+    await select(1);
+    await page.keyboard.type("*");
+    await expectSecret("s*3cr3t");
+    // An emoji at the end, then replaced by another emoji through a selection.
+    await select(7);
+    await page.keyboard.type("\u{1F600}");
+    await expectSecret("s*3cr3t\u{1F600}");
+    await select(7, 8);
+    await page.keyboard.type("\u{1F601}");
+    await expectSecret("s*3cr3t\u{1F601}");
+    // Backspace in the middle removes the `*` typed earlier.
+    await select(2);
+    await page.keyboard.press("Backspace");
+    await expectSecret("s3cr3t\u{1F601}");
+
+    expect(errors).toEqual([]);
+  });
+
   test("password field exposes one mask glyph per character and never plaintext", async ({
     page,
     browserName,
@@ -473,6 +573,10 @@ test.describe("egui-web-accesskit E2E", () => {
 
     const pwBox = overlay.getByLabel("Password:");
     await expect(pwBox).toHaveAttribute("type", "password");
+    // Mirroring the masked value must not move focus into the field (WebKit focuses an input on
+    // `setSelectionRange` when nothing else has focus).
+    await settleFrames(page);
+    await expect(pwBox).not.toBeFocused();
     const domValue = await pwBox.inputValue();
     expect(domValue).toMatch(/^\*+$/);
     expect(domValue.length).toBe(6);
@@ -619,6 +723,289 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
+  test("a DOM text selection made on focus survives egui moving its cursor to the end", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const noteBox = overlay.getByRole("textbox", { name: "Note:" });
+    await expect(noteBox).toBeAttached({ timeout: 15000 });
+
+    // Move focus in from another mirrored control, select all, then let egui run. egui puts its
+    // cursor at the end on focus; the bridge must keep the DOM selection, not write that back.
+    const lost = await noteBox.evaluate(async (el) => {
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const slider = document.querySelector('[data-egui-accesskit="true"] input[type=range]');
+      let lost = 0;
+      for (let trial = 0; trial < 8; trial++) {
+        slider.focus();
+        for (let i = 0; i < 3; i++) await frame();
+        el.focus();
+        el.setSelectionRange(0, el.value.length);
+        for (let i = 0; i < 6; i++) await frame();
+        if (el.selectionStart !== 0 || el.selectionEnd !== el.value.length) lost++;
+      }
+      return lost;
+    });
+    expect(lost).toBe(0);
+  });
+
+  test("controls are mirrored at their real position on a high-density display", async ({
+    browser,
+  }) => {
+    // At a device pixel ratio of 2 egui reports bounds in device pixels, so the overlay's
+    // transform scales by 0.5. A real click at a mirrored control's centre must reach egui.
+    const context = await browser.newContext({ deviceScaleFactor: 2 });
+    const page = await context.newPage();
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    // The scale follows devicePixelRatio, as eframe's pointer mapping does, even where DPR
+    // emulation leaves the canvas buffer at its CSS size.
+    const display = await page.evaluate(() => ({
+      dpr: window.devicePixelRatio,
+      transform: document.querySelector('[data-egui-accesskit="true"]').style.transform,
+    }));
+    expect(display.dpr).toBe(2);
+    expect(display.transform).toMatch(/^scale\(0\.5(, 0\.5)?\)$/);
+
+    await clickWithMouse(page, incBtn);
+    await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
+    const notify = overlay.getByRole("checkbox", { name: "Enable notifications" });
+    await clickWithMouse(page, notify);
+    await expect(notify).toHaveAttribute("aria-checked", "true");
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
+  test("controls stay aligned when the host page pads the canvas", async ({ page }) => {
+    // egui draws into the canvas content box, which starts after the padding, and eframe maps
+    // pointers from there too. The mirror must start at the same place. Under content-box
+    // sizing the padding resizes only the border box; under border-box only the content box.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const mirrorOffset = () =>
+      page.evaluate(() => {
+        const canvas = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const mirror = document
+          .querySelector('[data-egui-accesskit="true"]')
+          .getBoundingClientRect();
+        return [Math.round(mirror.left - canvas.left), Math.round(mirror.top - canvas.top)];
+      });
+
+    const cases = [
+      ["content-box", "36px 0 0 48px", [48, 36]],
+      // Same total padding, so neither box moves or resizes: only the content box does.
+      ["content-box", "0 0 36px 48px", [48, 0]],
+      ["border-box", "20px 0 0 30px", [30, 20]],
+    ];
+    for (const [i, [sizing, padding, offset]] of cases.entries()) {
+      await page.evaluate(
+        ([sizing, padding]) => {
+          const canvas = document.getElementById("the_canvas_id");
+          canvas.style.boxSizing = sizing;
+          canvas.style.padding = padding;
+        },
+        [sizing, padding]
+      );
+      await expect.poll(mirrorOffset).toEqual(offset);
+      await clickWithMouse(page, incBtn);
+      await expect(overlay.getByText(`Button clicked ${i + 1} times`)).toBeAttached();
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test("controls stay aligned when the host page moves the canvas without resizing it", async ({
+    page,
+  }) => {
+    // A margin change moves the canvas but resizes neither the canvas nor the document, so no
+    // resize, scroll or ResizeObserver event fires.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const mirrorOffset = () =>
+      page.evaluate(() => {
+        const canvas = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const mirror = document
+          .querySelector('[data-egui-accesskit="true"]')
+          .getBoundingClientRect();
+        return [Math.round(mirror.left - canvas.left), Math.round(mirror.top - canvas.top)];
+      });
+
+    await page.evaluate(() => {
+      document.getElementById("the_canvas_id").style.margin = "30px 0 0 40px";
+    });
+    await expect.poll(mirrorOffset).toEqual([0, 0]);
+    await clickWithMouse(page, incBtn);
+    await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
+    expect(errors).toEqual([]);
+  });
+
+  test("controls stay aligned inside a transformed ancestor", async ({ page }) => {
+    // A transform on an ancestor makes it the containing block of the fixed-position overlay,
+    // so viewport coordinates alone would offset the overlay by the ancestor's position.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    await page.evaluate(() => {
+      document.body.style.margin = "30px 0 0 40px";
+      document.body.style.transform = "translate(0)";
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const canvas = document.getElementById("the_canvas_id").getBoundingClientRect();
+          const mirror = document
+            .querySelector('[data-egui-accesskit="true"]')
+            .getBoundingClientRect();
+          return [Math.round(mirror.left - canvas.left), Math.round(mirror.top - canvas.top)];
+        })
+      )
+      .toEqual([0, 0]);
+    await clickWithMouse(page, incBtn);
+    await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
+    expect(errors).toEqual([]);
+  });
+
+  for (const dpr of [1, 2]) {
+    test(`random host layout changes keep the overlay on the canvas content box (DPR ${dpr})`, async ({
+      browser,
+    }) => {
+      // Padding, border, margin, box-sizing, an ancestor transform or zoom and viewport changes in
+      // random order. After each, with one egui frame, the overlay must cover the content box.
+      test.setTimeout(120000);
+      const context = await browser.newContext({ deviceScaleFactor: dpr });
+      const page = await context.newPage();
+      const errors = [];
+      collectErrors(page, errors);
+      await page.goto("/");
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      await expect(overlay.getByRole("button", { name: "Increment counter" })).toBeAttached({
+        timeout: 15000,
+      });
+      let seed = Number(process.env.FUZZ_SEED ?? 12345);
+      const rnd = (n) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+      };
+      const px = () => `${rnd(5) * 7}px`;
+      const ops = [
+        () => ["canvas", "padding", `${px()} ${px()} ${px()} ${px()}`],
+        () => ["canvas", "border", rnd(2) ? `${rnd(4) * 3}px solid red` : "0"],
+        () => ["canvas", "margin", `${px()} 0 0 ${px()}`],
+        () => ["canvas", "boxSizing", rnd(2) ? "border-box" : "content-box"],
+        () => ["body", "transform", rnd(2) ? "translate(0)" : "none"],
+        () => ["body", "zoom", ["1", "1.25", "0.8"][rnd(3)]],
+        () => ["body", "margin", `${px()} 0 0 ${px()}`],
+        () => ["viewport", "", [900 + rnd(4) * 60, 600 + rnd(4) * 40]],
+      ];
+      const mismatch = () =>
+        page.evaluate(() => {
+          const canvas = document.getElementById("the_canvas_id");
+          const style = getComputedStyle(canvas);
+          const r = canvas.getBoundingClientRect();
+          // Computed lengths are unzoomed; an ancestor's CSS zoom scales them on screen.
+          const zoom = r.width / canvas.offsetWidth;
+          const px = (name) => (parseFloat(style[name]) || 0) * zoom;
+          const want = [
+            r.left + px("borderLeftWidth") + px("paddingLeft"),
+            r.top + px("borderTopWidth") + px("paddingTop"),
+            canvas.clientWidth * zoom - px("paddingLeft") - px("paddingRight"),
+            canvas.clientHeight * zoom - px("paddingTop") - px("paddingBottom"),
+          ];
+          const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
+          const got = [o.left, o.top, o.width, o.height];
+          return got.every((g, i) => Math.abs(g - want[i]) < 1.01)
+            ? ""
+            : `want ${want.map(Math.round)} got ${got.map(Math.round)}`;
+        });
+      for (let step = 0; step < 40; step++) {
+        const [target, prop, value] = ops[rnd(ops.length)]();
+        if (target === "viewport") {
+          await page.setViewportSize({ width: value[0], height: value[1] });
+        } else {
+          await page.evaluate(
+            ([target, prop, value]) => {
+              const el =
+                target === "body" ? document.body : document.getElementById("the_canvas_id");
+              el.style[prop] = value;
+            },
+            [target, prop, value]
+          );
+        }
+        // A clipped canvas can move without changing what the IntersectionObserver sees; the
+        // bridge then catches the move on egui's next frame, which a pointer move requests.
+        await page.mouse.move(300 + rnd(200), 300 + rnd(100));
+        await expect
+          .poll(mismatch, { message: `step ${step}: ${target}.${prop} = ${value}` })
+          .toBe("");
+      }
+      expect(errors).toEqual([]);
+      await context.close();
+    });
+  }
+
+  test("controls stay aligned under an ancestor's CSS zoom", async ({ page }) => {
+    // An ancestor's zoom multiplies the overlay's own left, top, size and transform, so the
+    // overlay would be scaled twice if it only used on-screen coordinates.
+    const errors = [];
+    collectErrors(page, errors);
+    await page.goto("/");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const incBtn = overlay.getByRole("button", { name: "Increment counter" });
+    await expect(incBtn).toBeAttached({ timeout: 15000 });
+    const geometry = () =>
+      page.evaluate(() => {
+        const c = document.getElementById("the_canvas_id").getBoundingClientRect();
+        const o = document.querySelector('[data-egui-accesskit="true"]').getBoundingClientRect();
+        return [o.left - c.left, o.top - c.top, o.width - c.width, o.height - c.height].map(
+          Math.round
+        );
+      });
+    for (const [i, zoom] of ["1.5", "0.8"].entries()) {
+      await page.evaluate((zoom) => {
+        document.body.style.zoom = zoom;
+        document.body.style.marginLeft = "20px";
+      }, zoom);
+      await expect.poll(geometry).toEqual([0, 0, 0, 0]);
+      await clickWithMouse(page, incBtn);
+      await expect(overlay.getByText(`Button clicked ${i + 1} times`)).toBeAttached();
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test("controls inside an egui::Window are mirrored at their real position", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.goto("/?window=1");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    const windowBtn = overlay.getByRole("button", { name: "Window action" });
+    await expect(windowBtn).toBeAttached({ timeout: 15000 });
+
+    // The window mirrors as a positioned region with bounds. If its offset were applied twice,
+    // the mirrored button would sit away from egui's button and this click would miss it.
+    await clickWithMouse(page, windowBtn);
+    await expect(overlay.getByText("Window clicked 1 times")).toBeAttached();
+    expect(errors).toEqual([]);
+  });
+
   test("the mirror tracks canvas geometry after a viewport resize", async ({ page }) => {
     const errors = [];
     page.on("pageerror", (err) => errors.push(err.message));
@@ -754,6 +1141,59 @@ test.describe("egui-web-accesskit E2E", () => {
     await expect(changeBtn).toBeFocused();
     expect(errors).toEqual([]);
   });
+
+  // egui reports its root as focused once the focused widget is gone, so focus goes to the root
+  // region. From there, Tab and Shift+Tab reach the first and last control, as egui gives them
+  // with nothing focused. With `egui-focus-recovery` (`recover`), egui itself moves focus to the
+  // next control, and the bridge follows it there.
+  for (const [control, recover, modal, afterLoss, afterTab, afterShiftTab] of [
+    ["Dismiss", false, false, "root", "Before", "note"],
+    // Inside a modal dialog, the dialog stands in for the root, and focus never leaves it.
+    ["Dismiss", false, true, "dialog", "Before", "note"],
+    // egui drops focus from a disabled widget as from a removed one.
+    ["Disable me", false, false, "root", "Before", "note"],
+    ["Dismiss", true, false, "After", "Disable me", "Before"],
+    ["Dismiss", true, true, "After", "Disable me", "Before"],
+    ["Disable me", true, false, "Last", "note", "After"],
+  ]) {
+    test(`focus follows egui to ${recover ? "the next control (egui-focus-recovery)" : "the root"} when the focused control is ${control === "Dismiss" ? "removed" : "disabled"}${modal ? " in a dialog" : ""}`, async ({
+      page,
+    }) => {
+      const errors = [];
+      page.on("pageerror", (err) => errors.push(err.message));
+
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      const target = overlay.getByRole("button", { name: control });
+      const focused = () =>
+        page.evaluate(() => {
+          const a = document.activeElement;
+          if (!a || a === document.body) return "body";
+          const root = document.querySelector('[data-egui-accesskit="true"]').firstElementChild;
+          if (a === root) return "root";
+          if (a.hasAttribute("data-ak-top-modal")) return "dialog";
+          return a.getAttribute("aria-label") || (a.tagName === "INPUT" ? "note" : a.tagName);
+        });
+
+      for (const [key, expected] of [
+        ["Tab", afterTab],
+        ["Shift+Tab", afterShiftTab],
+      ]) {
+        await page.goto(`/?dismiss=1${recover ? "&recover=1" : ""}${modal ? "&modal=1" : ""}`);
+        await expect(target).toBeAttached({ timeout: 15000 });
+        // egui reports its root as focused while no widget is; that must not make it a Tab stop.
+        await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
+        await target.focus();
+        await page.keyboard.press("Enter");
+        if (control === "Dismiss") await expect(target).toHaveCount(0);
+        else await expect(target).toBeDisabled();
+        await expect.poll(focused).toBe(afterLoss);
+        await page.keyboard.press(key);
+        await expect.poll(focused).toBe(expected);
+        await expect(overlay.locator("[data-ak-placeholder]")).toHaveCount(0);
+      }
+      expect(errors).toEqual([]);
+    });
+  }
 
   test("axe-core finds no violations after the demo's stateful controls change", async ({
     page,
@@ -920,5 +1360,152 @@ test.describe("egui-web-accesskit E2E", () => {
     await expect(overlay.getByText("Button clicked 1 times")).toBeAttached();
 
     expect(errors).toEqual([]);
+  });
+  test("incremental DOM updates match a fresh build across random UI changes", async ({
+    browser,
+  }) => {
+    // A canonical, style-free snapshot of the mirror: structure, tags, roles, ARIA state, text.
+    const snapshot = (page) =>
+      page.evaluate(() => {
+        const ATTRS = [
+          "role",
+          "aria-label",
+          "aria-checked",
+          "aria-pressed",
+          "aria-selected",
+          "aria-expanded",
+          "aria-controls",
+          "aria-level",
+          "aria-disabled",
+          "aria-modal",
+          "href",
+          "type",
+          "disabled",
+          "tabindex",
+          "data-accesskit-id",
+        ];
+        const walk = (el) => {
+          const out = { tag: el.tagName };
+          for (const name of ATTRS) if (el.hasAttribute(name)) out[name] = el.getAttribute(name);
+          const text = [...el.childNodes]
+            .filter((n) => n.nodeType === Node.TEXT_NODE)
+            .map((n) => n.textContent)
+            .join("");
+          if (text) out.text = text;
+          if (el.type === "checkbox" || el.type === "radio") out.checked = el.checked;
+          const children = [...el.children].filter((c) => c.hasAttribute("data-accesskit-id"));
+          if (children.length) out.children = children.map(walk);
+          return out;
+        };
+        const root = document.querySelector('[data-egui-accesskit="true"]');
+        return [...root.children].filter((c) => c.hasAttribute("data-accesskit-id")).map(walk);
+      });
+    const showStep = async (page, step) => {
+      const overlay = page.locator('[data-egui-accesskit="true"]');
+      await expect(overlay.getByText(`Fuzz step ${step}`, { exact: true })).toBeAttached({
+        timeout: 15000,
+      });
+      // Let egui's multi-pass layout settle before reading the mirror.
+      for (let i = 0; i < 4; i++) await settleFrames(page);
+    };
+
+    const errors = [];
+    const incremental = await browser.newPage();
+    collectErrors(incremental, errors);
+    await incremental.goto("/?fuzz=1#step=0");
+    await showStep(incremental, 0);
+    let step = 0;
+    // FUZZ_CHECKPOINTS="10,50,200" runs a longer sequence locally.
+    const checkpoints = (process.env.FUZZ_CHECKPOINTS ?? "6,14,23,35,48,62,77")
+      .split(",")
+      .map(Number);
+    test.setTimeout(Math.max(240_000, Math.max(...checkpoints) * 3_000));
+    for (const checkpoint of checkpoints) {
+      while (step < checkpoint) {
+        step += 1;
+        await incremental.evaluate((s) => {
+          location.hash = `step=${s}`;
+        }, step);
+        await showStep(incremental, step);
+        expect(await mirrorProblems(incremental), `step ${step}`).toEqual([]);
+      }
+      const fresh = await browser.newPage();
+      collectErrors(fresh, errors);
+      await fresh.goto(`/?fuzz=1&step=${checkpoint}`);
+      await showStep(fresh, checkpoint);
+      expect(await snapshot(incremental), `step ${checkpoint}`).toEqual(await snapshot(fresh));
+      await fresh.close();
+    }
+    await incremental.close();
+    expect(errors).toEqual([]);
+  });
+
+  test("random keyboard interaction keeps the mirror consistent", async ({ page, context }) => {
+    // FUZZ_ACTIONS=1000 runs a longer sequence locally.
+    const actions = Number(process.env.FUZZ_ACTIONS ?? 120);
+    test.setTimeout(Math.max(120_000, actions * 1_500));
+    const errors = [];
+    collectErrors(page, errors);
+    // Links in the fuzz UI open in a new tab; never leave the page under test.
+    await context.route("https://example.com/**", (route) => route.abort());
+    context.on("page", (popup) => popup.close());
+
+    await page.goto("/?fuzz=1#step=0");
+    const overlay = page.locator('[data-egui-accesskit="true"]');
+    await expect(overlay.getByText("Fuzz step 0", { exact: true })).toBeAttached({
+      timeout: 15000,
+    });
+
+    // FUZZ_SEED varies the key sequence for an independent run.
+    let seed = Number(process.env.FUZZ_SEED ?? 0x2468ace1) >>> 0;
+    const next = (bound) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed % bound;
+    };
+    const keys = [
+      "Tab",
+      "Shift+Tab",
+      "Space",
+      "Enter",
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowRight",
+      "x",
+      "Backspace",
+      "Escape",
+    ];
+    let step = 0;
+    for (let i = 0; i < actions; i++) {
+      if (next(4) === 0) {
+        step += 1;
+        await page.evaluate((s) => {
+          location.hash = `step=${s}`;
+        }, step);
+      }
+      // Like a screen reader moving its cursor, sometimes jump to a random mirrored control.
+      if (next(5) === 0) {
+        await page.evaluate((pick) => {
+          const controls = document.querySelectorAll('[data-egui-accesskit="true"] [data-ak-kind]');
+          controls[pick % Math.max(controls.length, 1)]?.focus();
+        }, next(1000));
+      }
+      const key = keys[next(keys.length)];
+      await page.keyboard.press(key);
+      for (let f = 0; f < 3; f++) await settleFrames(page);
+      const where = `action ${i} (${key}, step ${step})`;
+      expect(await mirrorProblems(page), where).toEqual([]);
+      const staleFocus = await page.evaluate(
+        () => document.activeElement !== null && !document.activeElement.isConnected
+      );
+      expect(staleFocus, `${where}: focus left on a removed element`).toBe(false);
+      const unusableFocus = await page.evaluate(() => {
+        const a = document.activeElement;
+        if (!a?.closest('[data-egui-accesskit="true"]')) return null;
+        if (a.disabled || a.closest("[inert]")) return a.id;
+        return null;
+      });
+      expect(unusableFocus, `${where}: focus left on a disabled or inert element`).toBeNull();
+      expect(errors, where).toEqual([]);
+    }
   });
 });
