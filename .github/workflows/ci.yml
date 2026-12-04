@@ -272,9 +272,36 @@ jobs:
           git commit -m "Publish $BRANCH demo ($GITHUB_SHA)"
           git push origin gh-pages
 
+  pages:
+    name: Serve gh-pages (every branch's own page)
+    needs: deploy
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # Always deploys the latest gh-pages, so a superseded pending run loses nothing.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+      - run: rm -rf .git
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
   smoke:
     name: Post-deploy smoke test (this branch's live page)
-    needs: deploy
+    needs: pages
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -295,7 +322,7 @@ jobs:
         run: |
           # Pages can lag a push by a short while: wait for the page before running the test.
           for i in $(seq 1 30); do
-            curl -fsS -o /dev/null "$PW_BASE_URL" && break
+            curl -fsS "$PW_BASE_URL" | grep -q 'the_canvas_id' && break
             sleep 10
           done
           npx playwright test --project=chrome
