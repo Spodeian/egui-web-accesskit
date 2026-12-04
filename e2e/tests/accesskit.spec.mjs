@@ -1499,6 +1499,13 @@ test.describe("egui-web-accesskit E2E", () => {
         () => document.activeElement !== null && !document.activeElement.isConnected
       );
       expect(staleFocus, `${where}: focus left on a removed element`).toBe(false);
+      const unusableFocus = await page.evaluate(() => {
+        const a = document.activeElement;
+        if (!a?.closest('[data-egui-accesskit="true"]')) return null;
+        if (a.disabled || a.closest("[inert]")) return a.id;
+        return null;
+      });
+      expect(unusableFocus, `${where}: focus left on a disabled or inert element`).toBeNull();
       expect(errors, where).toEqual([]);
     }
   });
