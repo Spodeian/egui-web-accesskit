@@ -66,9 +66,6 @@ pub struct WebAccessKitConfig {
     /// user interacts with the activation control or [`WebAccessKitPlugin::activate`]
     /// is called. Defaults to `false` (eager mirroring).
     pub lazy: bool,
-    /// Where keyboard focus goes when `egui` removes or disables the control that has it.
-    /// Defaults to [`LostFocus::Root`], which matches native `egui`.
-    pub lost_focus: LostFocus,
 }
 
 impl WebAccessKitConfig {
@@ -76,7 +73,7 @@ impl WebAccessKitConfig {
     pub fn new(canvas_id: impl Into<String>) -> Self {
         Self {
             canvas_id: canvas_id.into(),
-            ..Self::default()
+            lazy: false,
         }
     }
 
@@ -86,31 +83,6 @@ impl WebAccessKitConfig {
         self.lazy = lazy;
         self
     }
-
-    /// Sets where keyboard focus goes when `egui` removes or disables the control that has it.
-    #[must_use]
-    pub fn with_lost_focus(mut self, lost_focus: LostFocus) -> Self {
-        self.lost_focus = lost_focus;
-        self
-    }
-}
-
-/// Where keyboard focus goes when `egui` removes or disables the mirrored control that has it,
-/// for example a button that hides or disables itself when activated from the keyboard.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LostFocus {
-    /// Follow `egui`, which reports its root as focused once the focused widget is gone or
-    /// disabled: focus the app's root region. Tab and Shift+Tab from it reach the app's first and
-    /// last control, as in native `egui`.
-    #[default]
-    Root,
-    /// Focus the next mirrored control after the removed one (else the one before it, else the
-    /// root region) and tell `egui`, so both agree. A text field focused this way takes `egui`'s
-    /// keyboard focus.
-    NextControl,
-    /// Leave focus where the browser puts it, on `document.body`. The browser's Tab still
-    /// continues from where the removed control was.
-    Body,
 }
 
 /// Drop-in [`egui::Plugin`] that mirrors `egui`'s AccessKit tree to the browser DOM on `wasm32`.
@@ -250,7 +222,6 @@ impl egui::Plugin for WebAccessKitPlugin {
             self.bridge_id,
             &self.config.canvas_id,
             self.config.lazy,
-            self.config.lost_focus,
             Arc::clone(&self.queue),
             wakeup,
             activate,
