@@ -1,6 +1,13 @@
 # egui-web-accesskit
 
+[![crates.io](https://img.shields.io/crates/v/egui-web-accesskit.svg)](https://crates.io/crates/egui-web-accesskit)
+[![docs.rs](https://docs.rs/egui-web-accesskit/badge.svg?version=0.35)](https://docs.rs/egui-web-accesskit/0.35)
+[![CI](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml/badge.svg?branch=egui-0.35)](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml?query=branch%3Aegui-0.35)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/egui-web-accesskit.svg)](#license)
+
 A drop-in `egui::Plugin` that mirrors `egui`'s AccessKit tree to a real HTML/ARIA DOM overlay when running on `wasm32`, giving screen readers and browser accessibility tools visibility into `egui` widgets without patching `egui` or `eframe`.
+
+**[Try the live demo](https://spodeian.github.io/egui-web-accesskit/)** with a screen reader, or inspect the mirrored DOM in your browser's developer tools.
 
 ## Version Compatibility
 
@@ -8,9 +15,9 @@ This repository mirrors `egui`'s minor version so there are no feature flags to 
 
 | `egui` / `eframe` | `egui-web-accesskit` | Branch / Tag |
 | --- | --- | --- |
-| `0.37` | `0.37` | `main` / `v0.37.4` |
-| `0.36` | `0.36` | `egui-0.36` / `v0.36.4` |
-| `0.35` | `0.35` | `egui-0.35` / `v0.35.4` |
+| `0.37` | `0.37` | `main` / `v0.37.5` |
+| `0.36` | `0.36` | `egui-0.36` / `v0.36.5` |
+| `0.35` | `0.35` | `egui-0.35` / `v0.35.5` |
 
 ## Quick Start
 
@@ -32,7 +39,7 @@ use egui_web_accesskit::WebAccessKitPlugin;
 cc.egui_ctx.add_plugin(WebAccessKitPlugin::new("the_canvas_id"));
 ```
 
-For canvases hosted inside a `ShadowRoot` on `wasm32`, construct with `WebAccessKitPlugin::from_canvas(canvas)`.
+For canvases hosted inside a `ShadowRoot` on `wasm32`, construct with `WebAccessKitPlugin::from_canvas(canvas)`, or `WebAccessKitPlugin::from_canvas_with_config(canvas, config)` to pass setup options.
 To defer AccessKit tree building until a screen reader user activates the lightweight toggle control (or until you call `WebAccessKitPlugin::activate(&ctx)`), use `WebAccessKitPlugin::new_lazy("the_canvas_id")` or `WebAccessKitConfig::new("the_canvas_id").with_lazy(true)`.
 When unmounting an `egui::Context` outside `eframe::WebRunner::destroy` (or on `egui 0.35`/`0.36`, which do not have `Plugin::on_exit`), call `WebAccessKitPlugin::teardown(&ctx)` to remove the DOM overlay and break the repaint-wakeup reference cycle.
 
@@ -41,7 +48,7 @@ This crate is intended only for `wasm32` deployment. On non-`wasm32` targets the
 ## How It Works
 
 1. `Plugin::setup` enables AccessKit on the `egui::Context` (unless `lazy: true`, in which case a single invisible activation `<button data-egui-accesskit-activate>` waits until focused/clicked or `WebAccessKitPlugin::activate(&ctx)` is called), mounts `<div data-egui-accesskit="true" role="application">` aligned over the target `<canvas>`'s CSS content box (`contain: strict`, `overflow: hidden`), attaches 9 container-level delegated DOM event handlers, and registers passive `window` `"scroll"` / `"resize"` listeners plus a canvas `ResizeObserver` so layout measurements only run when viewport geometry or DPR actually changes.
-2. `Plugin::output_hook` skips intermediate discarded layout passes, takes ownership of `output.platform_output.accesskit_update`, diffs changes incrementally via `accesskit_consumer::Tree` (`TreeDelta`), hoists popups attached to leaf elements (`<button>`, `<input>`, `<textarea>`, `<a>`) with `aria-controls` / `aria-expanded`, maintains O(1) modal `inert` background trapping, moves focus into a dialog opened from the keyboard (and back to its opener on close), and patches only changed DOM attributes/bounds (`position: absolute` with scratch-buffer formatting so outer page scrolling is O(1)).
+2. `Plugin::output_hook` skips intermediate discarded layout passes, takes ownership of `output.platform_output.accesskit_update`, diffs changes incrementally via `accesskit_consumer::Tree` (`TreeDelta`), hoists popups attached to leaf elements (`<button>`, `<input>`, `<textarea>`, `<a>`) with `aria-controls` / `aria-expanded`, maintains O(1) modal `inert` background trapping, moves focus into a dialog opened from the keyboard (and back to its opener on close), and patches only changed DOM attributes/bounds (`position: fixed` in egui's physical pixels with scratch-buffer formatting, so outer page scrolling is O(1) and a zoom or resize rewrites only the overlay's `transform`).
 3. `Plugin::input_hook` keeps `RawInput::focused` true while a mirrored DOM element has focus and drains delegated DOM events (`click`, `Enter`/`Space` activation on custom roles such as `option`, `Escape` and single-line `Enter` key forwarding, `focus` + `ScrollIntoView`, `input` / `compositionend`, masked password range edits, `select` / navigation `keyup` selection updates, `PageUp`/`PageDown` scroll actions, and arrow keys on unstepped sliders) into `RawInput::events`. On `egui 0.35`/`0.36` where `TextEdit` does not handle `Action::SetValue` / `Action::ReplaceSelectedText`, DOM text edits fall back cleanly to focus-synchronized `Key::A` + `Backspace` + `Event::Paste` / `SetTextSelection` events, and overlay focus sync never steals DOM focus away from `<canvas>` or `eframe`'s `TextAgent`.
 4. `Plugin::on_exit` / `WebAccessKitPlugin::teardown` disconnects the `ResizeObserver`, tears down DOM event listeners (including capture-phase `window` listeners), clears modal `inert` attributes, and removes the overlay container.
 
@@ -77,9 +84,10 @@ ui.ctx().accesskit_node_builder(docs.id, |node| {
 
 ## Layout, Shadow DOM, & Input Routing Notes
 
-- **Canvas sizing, outer scroll, and zoom:** Mirrored children use `position: absolute` inside an `overflow: hidden; contain: strict` overlay synced to the canvas content box (via `getBoundingClientRect()`, `clientLeft`/`clientTop`/`clientWidth`/`clientHeight`, backing buffer ratio, `window` scroll/resize, and `ResizeObserver`), so outer page scrolling is O(1) (container `left`/`top` only), host CSS layout shifts stay aligned while `egui` is idle, and `ctx.set_zoom_factor(...)` scales accurately.
+- **Canvas sizing, outer scroll, and zoom:** Mirrored children use `position: fixed` in egui's physical pixels (resolved against the overlay, so nested bounded containers such as `egui::Window` add no extra offset) inside an `overflow: hidden; contain: strict` overlay synced to the canvas content box and scaled to CSS pixels by a single `transform: scale(...)` (via `getBoundingClientRect()`, `clientLeft`/`clientTop`/`clientWidth`/`clientHeight` plus computed padding, `1 / devicePixelRatio` to match eframe's pointer mapping, `window` scroll/resize, `ResizeObserver` on the canvas content and border boxes, and an `IntersectionObserver` that notices the canvas moving without resizing), so outer page scrolling is O(1) (container `left`/`top` only), host CSS layout shifts stay aligned while `egui` is idle, and `ctx.set_zoom_factor(...)` scales accurately.
 - **Shadow DOM:** `WebAccessKitPlugin::from_canvas(canvas)` attaches the overlay inside the canvas's parent `ShadowRoot` and resolves focus against `shadowRoot.activeElement`.
 - **Password fields:** Plaintext is never written into `DomNodeSpec` or DOM attributes. The mirrored `<input type="password">` holds one ASCII `*` per character (Chromium exposes one mask glyph per character to assistive tech, so multi-byte bullets would be read as several glyphs each). User edits are translated via diffed UTF-16 `SetTextSelection` + `ReplaceSelectedText` (or fallback paste on `0.35`/`0.36`, and `SetValue` / select-all paste when replacing all text) without leaking plaintext.
+- **Removed or disabled focused controls:** When egui removes or disables the control that has keyboard focus, the bridge focuses the app's root region, as native egui does. To move focus to the next control instead, on every platform, add the [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery) plugin (`egui-focus-recovery = "0.35"`, then `cc.egui_ctx.add_plugin(egui_focus_recovery::FocusRecoveryPlugin::default())`): the bridge follows egui's focus, and the end-to-end tests run both plugins together.
 - **Dialogs and keyboard focus:** Opening a modal marks the background `inert`, which would otherwise drop DOM focus to `document.body` when it was on the trigger button. For DOM-driven opens the bridge moves focus to the dialog's first control, traps `Tab` / `Shift+Tab` inside it, and returns focus to the opener when it closes.
 - **Text field names and autocomplete:** `aria-label` is only rewritten when the accessible name changes, so typing and Backspace do not re-announce the field. `aria-autocomplete` is mirrored only when the application explicitly sets `Node::set_auto_complete`.
 - **IME & focus coordination:** Clicking or typing directly on `<canvas>` leaves focus on `<canvas>` / `eframe::TextAgent`; when editing inside a mirrored DOM `<input>` / `<textarea>`, `InputEvent.isComposing` pauses `egui` value sync until `compositionend` commits.
@@ -107,3 +115,9 @@ See [examples/demo/README.md](examples/demo/README.md) to run the interactive `e
 - **Role coverage:** Core interactive controls (`Button` including toggle `aria-pressed`, `DisclosureTriangle`, `Tab`/`TabList`/`TabPanel`, `Menu`/`MenuBar`/`MenuItem*`, `CheckBox` including mixed tri-state, `Switch`, `RadioButton`/`RadioGroup`, `ComboBox`/`EditableComboBox` with `ListBox`/`option`, `Table`/`Grid`/`TreeGrid` with `Row`/`Cell`/`GridCell`/`Header`, `Tree`/`TreeItem`, `Slider` stepped and unstepped, `SpinButton`/`DragValue`, `ProgressIndicator`, single-line, multiline, and password `TextEdit`, `Label`, `Image`, `Link`, landmarks, `Window`, `Dialog`/`AlertDialog` with `aria-modal` + `inert`, `Alert`/`Status` with `aria-live`, headings with `aria-level`, and lists) and rich ARIA metadata (`aria-required`, `aria-invalid`, `aria-errormessage`, `aria-describedby`, `aria-activedescendant`, `aria-orientation`, `aria-posinset`, `aria-setsize`, `aria-rowcount`/`aria-colcount`, `aria-rowindex`/`aria-colindex`) are mirrored with hierarchy context guards.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

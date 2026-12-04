@@ -786,11 +786,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-focus-recovery"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "516391d44302552d882c60bcbbfbaf59ec299666d9519a9e492a2bbfe2b00b05"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "egui-web-accesskit"
-version = "0.35.4"
+version = "0.35.5"
 dependencies = [
  "accesskit_consumer 0.36.0",
  "egui",
+ "js-sys",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -801,6 +811,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "egui-focus-recovery",
  "egui-web-accesskit",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2218,9 +2229,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
