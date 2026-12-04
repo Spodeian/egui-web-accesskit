@@ -8,16 +8,22 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, Document, Element, Event, FocusOptions, HtmlCanvasElement,
-    HtmlElement, HtmlInputElement, HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver,
-    ShadowRoot, Window,
+    HtmlElement, HtmlInputElement, HtmlTextAreaElement, InputEvent, IntersectionObserver,
+    IntersectionObserverEntry, IntersectionObserverInit, KeyboardEvent, ResizeObserver, ShadowRoot,
+    Window,
 };
 
+use crate::attrs::{
+    InteractionKind, attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper,
+    natively_focusable, text_content,
+};
+use crate::focus::{FocusAction, FocusAt, FocusEnv, FocusMachine};
 use crate::mapper::{
     DomNodeSpec, DomTag, TreeBridge, TreeDelta, click_action, decrement_action, focus_action,
     increment_action, replace_selected_text_action, scroll_action, scroll_into_view_action,
     set_numeric_value_action, set_value_action,
 };
-use egui::accesskit::{Action, ActionRequest, Invalid, Live, NodeId, Orientation, Rect, Toggled};
+use egui::accesskit::{Action, ActionRequest, NodeId, Rect, Toggled};
 
 pub(crate) enum PendingDomEvent {
     Action(ActionRequest),
@@ -37,13 +43,22 @@ pub(crate) enum PendingDomEvent {
         anchor_utf16: usize,
         focus_utf16: usize,
     },
+    /// DOM focus moved onto a mirrored node; the drain decides whether egui should follow.
+    DomFocus(NodeId),
+    /// The lazy activation control was used. `button_focused` is captured when the event
+    /// fires: by the time the queue is drained, focus may have moved on (eframe can move it to
+    /// the canvas), and focus must still be brought into the mirror.
+    Activate {
+        button_focused: bool,
+    },
 }
 
 impl PendingDomEvent {
     fn target_node(&self) -> Option<NodeId> {
         match self {
             Self::Action(req) => Some(req.target_node),
-            Self::KeyPress(_) => None,
+            Self::KeyPress(_) | Self::Activate { .. } => None,
+            Self::DomFocus(node) => Some(*node),
             Self::SetValue { target_node, .. }
             | Self::ReplaceRange { target_node, .. }
             | Self::TextSelection { target_node, .. } => Some(*target_node),
@@ -56,7 +71,10 @@ impl PendingDomEvent {
             Self::Action(req) => {
                 matches!(req.action, Action::SetValue | Action::ReplaceSelectedText)
             }
-            Self::KeyPress(_) | Self::TextSelection { .. } => false,
+            Self::KeyPress(_)
+            | Self::TextSelection { .. }
+            | Self::DomFocus(_)
+            | Self::Activate { .. } => false,
         }
     }
 
@@ -70,12 +88,33 @@ impl PendingDomEvent {
                 req.action,
                 Action::SetValue | Action::ReplaceSelectedText | Action::SetTextSelection
             ),
-            Self::KeyPress(_) => false,
+            Self::KeyPress(_) | Self::DomFocus(_) | Self::Activate { .. } => false,
         }
     }
 }
 
 pub(crate) type ActionQueue = Arc<Mutex<Vec<PendingDomEvent>>>;
+
+/// A password field's DOM state just before an edit, used to forward that edit to egui.
+#[derive(Clone, Default)]
+struct PasswordBefore {
+    /// The (masked) DOM value.
+    value: String,
+    /// The DOM selection `(start, end)` in UTF-16 units, captured on `beforeinput`.
+    selection: Option<(usize, usize)>,
+    /// `beforeinput`'s `data` for insertions, used to cross-check the inserted text.
+    data: Option<String>,
+}
+
+impl PasswordBefore {
+    /// A baseline value with no edit in progress.
+    fn value(value: String) -> Self {
+        Self {
+            value,
+            ..Self::default()
+        }
+    }
+}
 type RepaintWakeup = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 type ActivateCallback = Box<dyn FnMut()>;
 
@@ -109,16 +148,15 @@ pub(crate) fn try_with_bridge_mut<R>(id: u64, f: impl FnOnce(&mut WebDomBridge) 
     })
 }
 
+/// [`crate::WebAccessKitPlugin::activate`], called from application code outside the hooks.
 pub(crate) fn activate_bridge(id: u64) {
-    activate_bridge_inner(id, false);
-}
-
-fn activate_bridge_from_dom(id: u64) {
-    activate_bridge_inner(id, true);
-}
-
-fn activate_bridge_inner(id: u64, from_dom: bool) {
-    let cb = try_with_bridge_mut(id, |bridge| bridge.take_activation(from_dom)).flatten();
+    let cb = try_with_bridge_mut(id, |bridge| {
+        let button_focused = bridge.activate_button.as_ref().is_some_and(|btn| {
+            active_element_for(bridge.container.as_ref(), &bridge.document).as_ref() == Some(btn)
+        });
+        bridge.take_activation(false, button_focused)
+    })
+    .flatten();
     if let Some(mut cb) = cb {
         cb();
     }
@@ -144,11 +182,12 @@ pub(crate) fn drain_pending_events(
         pending.drain(..).collect::<Vec<_>>()
     };
 
-    let deferred = with_bridge_mut(id, |bridge| {
+    let (deferred, activate) = with_bridge_mut(id, |bridge| {
         bridge.dom_action_in_flight = true;
         let current_focus = bridge.tree.focused_id();
         let mut focus_requested = HashSet::new();
         let mut deferred = Vec::new();
+        let mut activate = None;
 
         for event in drained {
             if !deferred.is_empty() {
@@ -160,7 +199,41 @@ pub(crate) fn drain_pending_events(
                     if req.action == Action::Focus {
                         focus_requested.insert(req.target_node);
                     }
+                    if req.action == Action::Click
+                        && bridge
+                            .tree
+                            .spec(req.target_node)
+                            .is_some_and(|s| s.tag == DomTag::Input)
+                    {
+                        // The browser toggles `checked` natively; resync after egui handles the
+                        // click in case it keeps the old state (e.g. indeterminate checkboxes).
+                        bridge.pending_reconcile.insert(req.target_node);
+                    }
                     out.push(egui::Event::AccessKitActionRequest(req));
+                }
+                PendingDomEvent::DomFocus(node) => {
+                    let Some(spec) = bridge.tree.spec(node) else {
+                        continue;
+                    };
+                    if InteractionKind::from_spec(spec) == InteractionKind::Text
+                        && supports_dom_selection(spec)
+                    {
+                        // egui moves its cursor to the end when it gains focus; keep the
+                        // selection the user or browser made in the DOM instead.
+                        bridge
+                            .focus_owned_selection
+                            .insert(node, FOCUS_SELECTION_UPDATES);
+                    }
+                    if spec.focusable && !spec.disabled && Some(node) != bridge.tree.root_id() {
+                        focus_requested.insert(node);
+                        out.push(egui::Event::AccessKitActionRequest(focus_action(node)));
+                        out.push(egui::Event::AccessKitActionRequest(
+                            scroll_into_view_action(node),
+                        ));
+                    }
+                }
+                PendingDomEvent::Activate { button_focused } => {
+                    activate = bridge.take_activation(true, button_focused);
                 }
                 PendingDomEvent::KeyPress(key) => {
                     out.push(egui::Event::Key {
@@ -180,7 +253,7 @@ pub(crate) fn drain_pending_events(
                 }
                 PendingDomEvent::SetValue { target_node, value } => {
                     if bridge.tree.supports_text_edit_actions(target_node) {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.push(egui::Event::AccessKitActionRequest(set_value_action(
                             target_node,
                             value,
@@ -194,7 +267,7 @@ pub(crate) fn drain_pending_events(
                     ) {
                         deferred.push(PendingDomEvent::SetValue { target_node, value });
                     } else {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.extend(TreeBridge::fallback_set_value_events(value));
                     }
                 }
@@ -212,7 +285,7 @@ pub(crate) fn drain_pending_events(
                         ) {
                             out.push(egui::Event::AccessKitActionRequest(req));
                         }
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.push(egui::Event::AccessKitActionRequest(
                             replace_selected_text_action(target_node, text),
                         ));
@@ -230,7 +303,7 @@ pub(crate) fn drain_pending_events(
                             text,
                         });
                     } else {
-                        bridge.pending_text_reconcile.insert(target_node);
+                        bridge.pending_reconcile.insert(target_node);
                         out.extend(bridge.tree.fallback_replace_range_events(
                             target_node,
                             anchor_utf16,
@@ -272,9 +345,13 @@ pub(crate) fn drain_pending_events(
         if deferred.is_empty() {
             bridge.deferred_focus_target = None;
         }
-        deferred
+        (deferred, activate)
     })
     .unwrap_or_default();
+    // Outside the bridge borrow: this enables AccessKit and requests a repaint.
+    if let Some(mut activate) = activate {
+        activate();
+    }
 
     if !deferred.is_empty() {
         if let Ok(mut pending) = queue.lock() {
@@ -352,44 +429,44 @@ impl Drop for AttachedListener {
 }
 
 struct ActiveResizeObserver {
-    observer: ResizeObserver,
+    observers: Vec<ResizeObserver>,
+    style_observer: Option<web_sys::MutationObserver>,
     _closure: Closure<dyn FnMut()>,
 }
 
 impl Drop for ActiveResizeObserver {
     fn drop(&mut self) {
-        self.observer.disconnect();
+        for observer in &self.observers {
+            observer.disconnect();
+        }
+        if let Some(observer) = &self.style_observer {
+            observer.disconnect();
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InteractionKind {
-    None,
-    Click,
-    Text,
-    Numeric { unstepped: bool },
+/// Notices the canvas moving without resizing (a host margin or sibling change), which fires no
+/// resize, scroll or ResizeObserver event. The observer's root margin shrinks the viewport to
+/// the canvas's own rectangle, so any move changes the intersection ratio. It is re-armed after
+/// every viewport sync.
+struct MoveObserver {
+    state: Rc<MoveState>,
+    closure: Closure<dyn FnMut(js_sys::Array, IntersectionObserver)>,
 }
 
-impl InteractionKind {
-    fn from_spec(spec: &DomNodeSpec) -> Self {
-        if spec.disabled {
-            return Self::None;
-        }
-        match spec.tag {
-            DomTag::Input => match spec.input_type {
-                Some("checkbox" | "radio") => Self::Click,
-                Some("range") => Self::Numeric {
-                    unstepped: spec.numeric_step.is_none(),
-                },
-                Some("number") if spec.aria_role == Some("spinbutton") => Self::Numeric {
-                    unstepped: spec.numeric_step.is_none(),
-                },
-                _ => Self::Text,
-            },
-            DomTag::TextArea => Self::Text,
-            DomTag::Button | DomTag::Anchor => Self::Click,
-            _ if spec.clickable => Self::Click,
-            _ => Self::None,
+struct MoveState {
+    current: RefCell<Option<IntersectionObserver>>,
+    /// The ratio the canvas had when the observer was armed (below 1 when an ancestor clips it).
+    threshold: Cell<f64>,
+    first: Cell<bool>,
+    /// The canvas's bounding rect when the observer was armed.
+    armed_rect: Cell<Option<(f64, f64, f64, f64)>>,
+}
+
+impl Drop for MoveObserver {
+    fn drop(&mut self) {
+        if let Some(observer) = self.state.current.borrow_mut().take() {
+            observer.disconnect();
         }
     }
 }
@@ -408,31 +485,41 @@ pub(crate) struct WebDomBridge {
     hoisted_children: HashMap<NodeId, Vec<NodeId>>,
     viewport_listeners: Vec<AttachedListener>,
     resize_observer: Option<ActiveResizeObserver>,
+    move_observer: Option<MoveObserver>,
     modal_nodes: HashSet<NodeId>,
     modal_dirty: bool,
-    /// Node that held DOM focus when a keyboard-driven modal opened; focus returns here on close.
-    modal_return_focus: Option<NodeId>,
-    /// Set while focus should move into a newly opened modal once one of its controls is mirrored.
-    modal_focus_pending: bool,
-    /// Set when the lazy activation button held focus and was removed, so focus must be
-    /// restored to the first mirrored control once the tree arrives.
-    activation_focus_pending: bool,
+    /// Focus decisions for keyboard-opened dialogs and lazy activation.
+    focus_machine: FocusMachine,
     inert_elements: Vec<Element>,
     queue: ActionQueue,
     repaint_wakeup: RepaintWakeup,
     syncing_focus: Rc<Cell<bool>>,
     syncing_selection: Rc<Cell<bool>>,
     dom_owned_selection: Rc<RefCell<HashSet<NodeId>>>,
+    /// Text fields that just took DOM focus, with the updates left before the flag expires.
+    /// Their DOM selection wins over egui's focus-gain cursor reset, which lands one or two
+    /// updates later depending on the egui version; the expiry stops a stale flag from
+    /// overriding a later egui-driven selection change.
+    focus_owned_selection: HashMap<NodeId, u8>,
+    /// Elements given a temporary `tabindex="-1"` so a dialog or the root region can hold focus.
+    /// Some element carries `data-ak-placeholder` (a temporary `tabindex="-1"`), so the next
+    /// idle update must check whether to release it.
+    placeholder_marked: Rc<Cell<bool>>,
     composing_nodes: Rc<RefCell<HashSet<NodeId>>>,
-    password_prev: HashMap<NodeId, String>,
-    pending_text_reconcile: HashSet<NodeId>,
+    password_prev: Rc<RefCell<HashMap<NodeId, PasswordBefore>>>,
+    pending_reconcile: HashSet<NodeId>,
     dom_action_in_flight: bool,
     deferred_focus_target: Option<NodeId>,
-    viewport_dirty: bool,
+    /// Set by scroll / resize listeners without borrowing the bridge, so a realign they could
+    /// not run themselves still happens on the next update.
+    viewport_dirty: Rc<Cell<bool>>,
     last_dpr: f64,
     last_buf_size: (u32, u32),
     last_canvas_rect: Option<(f64, f64, f64, f64)>,
     last_scale: Option<(f64, f64)>,
+    /// The overlay's `left`, `top` and transform scale as last written, after correcting for
+    /// an ancestor's zoom, transform or containing block.
+    overlay_written: Option<[f64; 4]>,
     bounds_buf: String,
 }
 
@@ -476,6 +563,9 @@ impl WebDomBridge {
             let _ = style.set_property("opacity", "0");
             let _ = style.set_property("pointer-events", "none");
             let _ = style.set_property("z-index", "1");
+            // Mirrored bounds are in egui's physical pixels; one `transform` on the overlay
+            // maps them to CSS pixels, so a zoom or resize rewrites one style, not every node.
+            let _ = style.set_property("transform-origin", "0 0");
             if canvas.is_some() {
                 let _ = style.set_property("overflow", "hidden");
                 let _ = style.set_property("contain", "strict");
@@ -538,42 +628,47 @@ impl WebDomBridge {
             hoisted_children: HashMap::new(),
             viewport_listeners: Vec::new(),
             resize_observer: None,
+            move_observer: None,
             modal_nodes: HashSet::new(),
             modal_dirty: false,
-            modal_return_focus: None,
-            modal_focus_pending: false,
-            activation_focus_pending: false,
+            focus_machine: FocusMachine::default(),
             inert_elements: Vec::new(),
             queue,
             repaint_wakeup: Rc::new(RefCell::new(Some(wakeup))),
             syncing_focus: Rc::new(Cell::new(false)),
             syncing_selection: Rc::new(Cell::new(false)),
             dom_owned_selection: Rc::new(RefCell::new(HashSet::new())),
+            focus_owned_selection: HashMap::new(),
+            placeholder_marked: Rc::new(Cell::new(false)),
             composing_nodes: Rc::new(RefCell::new(HashSet::new())),
-            password_prev: HashMap::new(),
-            pending_text_reconcile: HashSet::new(),
+            password_prev: Rc::new(RefCell::new(HashMap::new())),
+            pending_reconcile: HashSet::new(),
             dom_action_in_flight: false,
             deferred_focus_target: None,
-            viewport_dirty: true,
+            viewport_dirty: Rc::new(Cell::new(true)),
             last_dpr: 0.0,
             last_buf_size: (0, 0),
             last_canvas_rect: None,
             last_scale: None,
+            overlay_written: None,
             bounds_buf: String::with_capacity(32),
         };
         if bridge.activated {
-            let _ = bridge.sync_viewport();
+            bridge.sync_viewport();
         }
         Some(bridge)
     }
 
-    fn take_activation(&mut self, from_dom: bool) -> Option<ActivateCallback> {
+    fn take_activation(
+        &mut self,
+        from_dom: bool,
+        button_focused: bool,
+    ) -> Option<ActivateCallback> {
         if let Some(btn) = self.activate_button.take() {
-            // Removing a focused element drops focus to `document.body`; remember to restore it.
-            if active_element_for(self.container.as_ref(), &self.document)
-                .is_some_and(|active| active == btn)
-            {
-                self.activation_focus_pending = true;
+            // A keyboard user was on the button: bring focus into the mirror once it is built,
+            // wherever focus went meanwhile (the body, or eframe's canvas).
+            if button_focused {
+                self.focus_machine.activation_button_removed();
             }
             btn.remove();
         }
@@ -581,7 +676,7 @@ impl WebDomBridge {
             return None;
         }
         self.activated = true;
-        self.viewport_dirty = true;
+        self.viewport_dirty.set(true);
         if from_dom {
             self.dom_action_in_flight = true;
         }
@@ -591,42 +686,123 @@ impl WebDomBridge {
     fn install_viewport_listeners(&mut self, id: u64) {
         self.viewport_listeners.clear();
         self.resize_observer = None;
+        self.move_observer = None;
 
-        let window_target: web_sys::EventTarget = self.window.clone().into();
-        if let Some(l) =
-            add_listener_with_options(&window_target, "scroll", true, true, move |_| {
+        // Viewport listeners mark the viewport dirty without borrowing the bridge, then try to
+        // realign right away; if the bridge is busy, the next update realigns instead.
+        let realign = {
+            let dirty = Rc::clone(&self.viewport_dirty);
+            move || {
+                dirty.set(true);
                 try_with_bridge_mut(id, Self::realign_viewport);
-            })
+            }
+        };
+        let window_target: web_sys::EventTarget = self.window.clone().into();
+        let on_scroll = realign.clone();
+        if let Some(l) =
+            add_listener_with_options(&window_target, "scroll", true, true, move |_| on_scroll())
         {
             self.viewport_listeners.push(l);
         }
+        let on_resize = realign.clone();
         if let Some(l) =
-            add_listener_with_options(&window_target, "resize", false, true, move |_| {
-                try_with_bridge_mut(id, Self::realign_viewport);
-            })
+            add_listener_with_options(&window_target, "resize", false, true, move |_| on_resize())
         {
             self.viewport_listeners.push(l);
         }
 
         if let Some(canvas) = &self.canvas {
-            let closure = Closure::wrap(Box::new(move || {
-                try_with_bridge_mut(id, Self::realign_viewport);
-            }) as Box<dyn FnMut()>);
+            let closure = Closure::wrap(Box::new(realign) as Box<dyn FnMut()>);
             if let Ok(observer) = ResizeObserver::new(closure.as_ref().unchecked_ref()) {
                 observer.observe(canvas);
+                // Content inserted or removed above the canvas moves it without resizing it;
+                // that usually resizes the document, so watch that too.
+                if let Some(root) = self.document.document_element() {
+                    observer.observe(&root);
+                }
+                let mut observers = vec![observer];
+                // Padding or a border moves the content box without resizing it under
+                // `box-sizing: content-box`, but it still resizes the border box.
+                if let Ok(border) = ResizeObserver::new(closure.as_ref().unchecked_ref()) {
+                    let options = web_sys::ResizeObserverOptions::new();
+                    options.set_box(web_sys::ResizeObserverBoxOptions::BorderBox);
+                    border.observe_with_options(canvas, &options);
+                    observers.push(border);
+                }
+                // Moving padding or border from one side to the other moves the content box
+                // without resizing or moving either box. shortcut: catches changes to the
+                // canvas's own `style` or `class` only, not an ancestor rule that does the same.
+                let style_observer =
+                    web_sys::MutationObserver::new(closure.as_ref().unchecked_ref())
+                        .ok()
+                        .filter(|observer| {
+                            let options = web_sys::MutationObserverInit::new();
+                            options.set_attributes(true);
+                            let filter = js_sys::Array::of2(&"style".into(), &"class".into());
+                            options.set_attribute_filter(&filter);
+                            observer.observe_with_options(canvas, &options).is_ok()
+                        });
                 self.resize_observer = Some(ActiveResizeObserver {
-                    observer,
+                    observers,
+                    style_observer,
                     _closure: closure,
                 });
             }
+
+            let state = Rc::new(MoveState {
+                current: RefCell::new(None),
+                threshold: Cell::new(1.0),
+                first: Cell::new(true),
+                armed_rect: Cell::new(None),
+            });
+            let callback_state = Rc::clone(&state);
+            let dirty = Rc::clone(&self.viewport_dirty);
+            let closure = Closure::wrap(Box::new(
+                move |entries: js_sys::Array, observer: IntersectionObserver| {
+                    let state = &callback_state;
+                    // A disconnected observer can still deliver a queued callback.
+                    let current = state
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| js_sys::Object::is(c, &observer));
+                    let entry = entries
+                        .get(entries.length().saturating_sub(1))
+                        .dyn_into::<IntersectionObserverEntry>();
+                    let (true, Ok(entry)) = (current, entry) else {
+                        return;
+                    };
+                    let ratio = entry.intersection_ratio();
+                    let first = state.first.replace(false);
+                    if (ratio - state.threshold.get()).abs() < 1e-5 {
+                        return;
+                    }
+                    if first {
+                        // Armed while partly clipped: re-arm at the ratio it really has. A
+                        // hidden canvas is left to the scroll and resize listeners.
+                        if ratio <= 0.0 {
+                            return;
+                        }
+                        state.threshold.set(ratio);
+                    }
+                    dirty.set(true);
+                    try_with_bridge_mut(id, Self::realign_viewport);
+                },
+            )
+                as Box<dyn FnMut(js_sys::Array, IntersectionObserver)>);
+            self.move_observer = Some(MoveObserver { state, closure });
         }
 
+        // The container listeners below never borrow the bridge: they read what they need from
+        // the element (`data-ak-kind`, `type`, `readonly`) and shared state, and queue events.
+        // Decisions that need the tree are made when the queue is drained.
         let container_target: web_sys::EventTarget = self.container.clone().into();
 
         // 1. Focus (capture phase because focus does not bubble).
         let syncing_focus = Rc::clone(&self.syncing_focus);
         let queue = Arc::clone(&self.queue);
         let wakeup = Rc::clone(&self.repaint_wakeup);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) =
             add_listener_with_options(&container_target, "focus", true, true, move |event| {
                 if syncing_focus.get() {
@@ -636,36 +812,27 @@ impl WebDomBridge {
                     return;
                 };
                 if target.has_attribute("data-egui-accesskit-activate") {
-                    activate_bridge_from_dom(id);
+                    push_events(
+                        &queue,
+                        &wakeup,
+                        [PendingDomEvent::Activate {
+                            button_focused: true,
+                        }],
+                    );
                     return;
                 }
                 let Some(node_id) = parse_node_id(&target) else {
                     return;
                 };
-                let should_focus = try_with_bridge_mut(id, |bridge| {
-                    let Some(spec) = bridge.tree.spec(node_id) else {
-                        return false;
-                    };
-                    if InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                        && spec.input_type == Some("password")
-                        && let Some(val) = read_text_value(&target)
-                    {
-                        bridge.password_prev.insert(node_id, val);
-                    }
-                    spec.focusable && !spec.disabled && Some(node_id) != bridge.tree.root_id()
-                })
-                .unwrap_or(false);
-                if should_focus {
-                    push_events(
-                        &queue,
-                        &wakeup,
-                        [
-                            PendingDomEvent::Action(focus_action(node_id)),
-                            PendingDomEvent::Action(scroll_into_view_action(node_id)),
-                        ],
-                    );
+                if element_is_editable_text(&target)
+                    && element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    passwords
+                        .borrow_mut()
+                        .insert(node_id, PasswordBefore::value(value));
                 }
+                push_events(&queue, &wakeup, [PendingDomEvent::DomFocus(node_id)]);
             })
         {
             self.viewport_listeners.push(l);
@@ -681,30 +848,35 @@ impl WebDomBridge {
             if target.has_attribute("data-egui-accesskit-activate") {
                 event.prevent_default();
                 event.stop_propagation();
-                activate_bridge_from_dom(id);
+                let button_focused = target
+                    .owner_document()
+                    .and_then(|doc| active_element_for(target.as_ref(), &doc))
+                    .is_some_and(|active| active == target);
+                push_events(
+                    &queue,
+                    &wakeup,
+                    [PendingDomEvent::Activate { button_focused }],
+                );
                 return;
             }
             let Some(node_id) = parse_node_id(&target) else {
                 return;
             };
-            let clickable_anchor = try_with_bridge_mut(id, |bridge| {
-                let spec = bridge.tree.spec(node_id)?;
-                (InteractionKind::from_spec(spec) == InteractionKind::Click)
-                    .then_some(spec.tag == DomTag::Anchor)
-            })
-            .flatten();
-            if let Some(is_anchor) = clickable_anchor {
-                if is_anchor {
-                    event.prevent_default();
-                }
-                event.stop_propagation();
-                push_action(&queue, &wakeup, click_action(node_id));
+            if element_kind(&target) != InteractionKind::Click {
+                return;
             }
+            if target.tag_name().eq_ignore_ascii_case("A") {
+                event.prevent_default();
+            }
+            event.stop_propagation();
+            push_action(&queue, &wakeup, click_action(node_id));
         }) {
             self.viewport_listeners.push(l);
         }
 
-        // 3. BeforeInput delegation (password snapshot before edits).
+        // 3. BeforeInput delegation: snapshot a password field's value and selection, so the
+        // `input` that follows can be forwarded as the exact edit instead of a value diff.
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "beforeinput",
@@ -714,46 +886,64 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                try_with_bridge_mut(id, |bridge| {
-                    if let Some(spec) = bridge.tree.spec(node_id)
-                        && InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                        && spec.input_type == Some("password")
-                        && let Some(val) = read_text_value(&target)
-                    {
-                        bridge.password_prev.insert(node_id, val);
-                    }
-                });
+                let input = event.dyn_ref::<InputEvent>();
+                // Mid-composition values are not a baseline; compositionend commits from the last.
+                if input.is_some_and(InputEvent::is_composing) {
+                    return;
+                }
+                if element_is_editable_text(&target)
+                    && element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    let selection = read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                    let data = input
+                        .filter(|ie| ie.input_type().starts_with("insert"))
+                        .and_then(InputEvent::data);
+                    passwords.borrow_mut().insert(
+                        node_id,
+                        PasswordBefore {
+                            value,
+                            selection,
+                            data,
+                        },
+                    );
+                }
             },
         ) {
             self.viewport_listeners.push(l);
         }
 
         // 4. CompositionStart delegation.
+        let passwords = Rc::clone(&self.password_prev);
+        let composing = Rc::clone(&self.composing_nodes);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "compositionstart",
             false,
             true,
             move |event| {
-                let Some((_, node_id)) = event_node_target(&event) else {
+                let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let hit = try_with_bridge_mut(id, |bridge| {
-                    if let Some(spec) = bridge.tree.spec(node_id)
-                        && InteractionKind::from_spec(spec) == InteractionKind::Text
-                        && !spec.read_only
-                    {
-                        bridge.composing_nodes.borrow_mut().insert(node_id);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-                if hit {
-                    event.stop_propagation();
+                if !element_is_editable_text(&target) {
+                    return;
                 }
+                // The selection now is exactly what the composition will replace.
+                if element_is_password(&target)
+                    && let Some(value) = read_text_value(&target)
+                {
+                    let selection = read_dom_selection(&target).map(|(a, f)| (a.min(f), a.max(f)));
+                    passwords.borrow_mut().insert(
+                        node_id,
+                        PasswordBefore {
+                            value,
+                            selection,
+                            data: None,
+                        },
+                    );
+                }
+                composing.borrow_mut().insert(node_id);
+                event.stop_propagation();
             },
         ) {
             self.viewport_listeners.push(l);
@@ -764,62 +954,30 @@ impl WebDomBridge {
         let wakeup = Rc::clone(&self.repaint_wakeup);
         let dom_owned = Rc::clone(&self.dom_owned_selection);
         let composing = Rc::clone(&self.composing_nodes);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) =
             add_listener_with_options(&container_target, "input", false, true, move |event| {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let is_composing = event
-                    .dyn_ref::<InputEvent>()
-                    .is_some_and(|ie| ie.is_composing());
-                let action = try_with_bridge_mut(id, |bridge| {
-                    let spec = bridge.tree.spec(node_id)?;
-                    match InteractionKind::from_spec(spec) {
-                        InteractionKind::Text if !spec.read_only => Some(Ok((
-                            spec.input_type == Some("password"),
-                            bridge.password_prev.get(&node_id).cloned(),
-                        ))),
-                        InteractionKind::Numeric { .. } => {
-                            let val = target
-                                .dyn_ref::<HtmlInputElement>()?
-                                .value()
-                                .parse::<f64>()
-                                .ok()?;
-                            Some(Err(val))
-                        }
-                        _ => None,
+                if element_is_editable_text(&target) {
+                    event.stop_propagation();
+                    let is_composing = event
+                        .dyn_ref::<InputEvent>()
+                        .is_some_and(|ie| ie.is_composing());
+                    if is_composing {
+                        composing.borrow_mut().insert(node_id);
+                        return;
                     }
-                })
-                .flatten();
-
-                match action {
-                    Some(Ok((is_pw, prev_pw))) => {
-                        event.stop_propagation();
-                        if is_composing {
-                            composing.borrow_mut().insert(node_id);
-                            return;
-                        }
-                        composing.borrow_mut().remove(&node_id);
-                        if let Some(new_val) = read_text_value(&target)
-                            && let Some(pw) = commit_text_value(
-                                &new_val,
-                                node_id,
-                                is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
-                                &dom_owned,
-                                &queue,
-                                &wakeup,
-                            )
-                        {
-                            try_with_bridge_mut(id, |bridge| {
-                                bridge.password_prev.insert(node_id, pw);
-                            });
-                        }
-                    }
-                    Some(Err(val)) => {
-                        event.stop_propagation();
-                        push_action(&queue, &wakeup, set_numeric_value_action(node_id, val));
-                    }
-                    None => {}
+                    composing.borrow_mut().remove(&node_id);
+                    commit_from_dom(&target, node_id, &passwords, &dom_owned, &queue, &wakeup);
+                } else if let InteractionKind::Numeric { .. } = element_kind(&target)
+                    && let Some(val) = target
+                        .dyn_ref::<HtmlInputElement>()
+                        .and_then(|input| input.value().parse::<f64>().ok())
+                {
+                    event.stop_propagation();
+                    push_action(&queue, &wakeup, set_numeric_value_action(node_id, val));
                 }
             })
         {
@@ -831,6 +989,7 @@ impl WebDomBridge {
         let wakeup = Rc::clone(&self.repaint_wakeup);
         let dom_owned = Rc::clone(&self.dom_owned_selection);
         let composing = Rc::clone(&self.composing_nodes);
+        let passwords = Rc::clone(&self.password_prev);
         if let Some(l) = add_listener_with_options(
             &container_target,
             "compositionend",
@@ -840,36 +999,10 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let text_info = try_with_bridge_mut(id, |bridge| {
-                    let spec = bridge.tree.spec(node_id)?;
-                    if InteractionKind::from_spec(spec) == InteractionKind::Text && !spec.read_only
-                    {
-                        Some((
-                            spec.input_type == Some("password"),
-                            bridge.password_prev.get(&node_id).cloned(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-                if let Some((is_pw, prev_pw)) = text_info {
+                if element_is_editable_text(&target) {
                     event.stop_propagation();
                     composing.borrow_mut().remove(&node_id);
-                    if let Some(new_val) = read_text_value(&target)
-                        && let Some(pw) = commit_text_value(
-                            &new_val,
-                            node_id,
-                            is_pw.then(|| prev_pw.as_deref().unwrap_or("")),
-                            &dom_owned,
-                            &queue,
-                            &wakeup,
-                        )
-                    {
-                        try_with_bridge_mut(id, |bridge| {
-                            bridge.password_prev.insert(node_id, pw);
-                        });
-                    }
+                    commit_from_dom(&target, node_id, &passwords, &dom_owned, &queue, &wakeup);
                 }
             },
         ) {
@@ -888,14 +1021,9 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let ok = try_with_bridge_mut(id, |bridge| {
-                    bridge.tree.spec(node_id).is_some_and(|s| {
-                        InteractionKind::from_spec(s) == InteractionKind::Text
-                            && supports_dom_selection(s)
-                    })
-                })
-                .unwrap_or(false);
-                if ok {
+                if element_kind(&target) == InteractionKind::Text
+                    && element_supports_selection(&target)
+                {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -923,14 +1051,9 @@ impl WebDomBridge {
                 let Some((target, node_id)) = event_node_target(&event) else {
                     return;
                 };
-                let ok = try_with_bridge_mut(id, |bridge| {
-                    bridge.tree.spec(node_id).is_some_and(|s| {
-                        InteractionKind::from_spec(s) == InteractionKind::Text
-                            && supports_dom_selection(s)
-                    })
-                })
-                .unwrap_or(false);
-                if ok {
+                if element_kind(&target) == InteractionKind::Text
+                    && element_supports_selection(&target)
+                {
                     emit_dom_selection(&target, node_id, &syncing_selection, &queue, &wakeup);
                 }
             })
@@ -938,9 +1061,12 @@ impl WebDomBridge {
             self.viewport_listeners.push(l);
         }
 
-        // 9. Keydown delegation (Escape/Enter forwarding, PageUp/PageDown scrolling, slider stepping, click keys).
+        // 9. Keydown delegation (Escape/Enter forwarding, Tab trap, PageUp/PageDown scrolling,
+        // slider stepping, click keys).
         let queue = Arc::clone(&self.queue);
         let wakeup = Rc::clone(&self.repaint_wakeup);
+        let container = self.container.clone();
+        let placeholder_marked = Rc::clone(&self.placeholder_marked);
         if let Some(l) = add_listener(&container_target, "keydown", move |event| {
             let Some(kb) = event.dyn_ref::<KeyboardEvent>() else {
                 return;
@@ -958,53 +1084,39 @@ impl WebDomBridge {
             if key == "Tab"
                 && !kb.is_composing()
                 && let Some(current) = event.target().and_then(|t| t.dyn_into::<Element>().ok())
+                && let Some(next) =
+                    tab_trap_target(&container, &current, kb.shift_key(), &placeholder_marked)
+                        .or_else(|| placeholder_shift_tab_target(&current, kb.shift_key()))
             {
-                let backwards = kb.shift_key();
-                let next =
-                    try_with_bridge_mut(id, |bridge| bridge.modal_tab_target(&current, backwards))
-                        .flatten();
-                if let Some(next) = next {
-                    event.prevent_default();
-                    event.stop_propagation();
-                    // Focus moves after the bridge borrow ends; the focus listener then reports
-                    // the change to egui.
-                    if let Some(html) = next.dyn_ref::<HtmlElement>() {
-                        let options = FocusOptions::new();
-                        options.set_prevent_scroll(true);
-                        let _ = html.focus_with_options(&options);
-                    }
+                event.prevent_default();
+                event.stop_propagation();
+                // The focus listener reports the change to egui.
+                if let Some(html) = next.dyn_ref::<HtmlElement>() {
+                    let options = FocusOptions::new();
+                    options.set_prevent_scroll(true);
+                    let _ = html.focus_with_options(&options);
                 }
             }
             let Some((target, node_id)) = event_node_target(&event) else {
                 return;
             };
-            match key.as_str() {
-                "PageDown" | "PageUp" if !target.tag_name().eq_ignore_ascii_case("TEXTAREA") => {
-                    event.prevent_default();
-                    event.stop_propagation();
-                    let action = if key == "PageDown" {
-                        Action::ScrollDown
-                    } else {
-                        Action::ScrollUp
-                    };
-                    push_action(&queue, &wakeup, scroll_action(node_id, action));
-                    return;
-                }
-                _ => {}
-            }
-            let info = try_with_bridge_mut(id, |bridge| {
-                bridge
-                    .tree
-                    .spec(node_id)
-                    .map(|s| (InteractionKind::from_spec(s), s.tag))
-            })
-            .flatten();
-            let Some((kind, tag)) = info else {
+            if matches!(key.as_str(), "PageDown" | "PageUp")
+                && !target.tag_name().eq_ignore_ascii_case("TEXTAREA")
+            {
+                event.prevent_default();
+                event.stop_propagation();
+                let action = if key == "PageDown" {
+                    Action::ScrollDown
+                } else {
+                    Action::ScrollUp
+                };
+                push_action(&queue, &wakeup, scroll_action(node_id, action));
                 return;
-            };
-            match kind {
+            }
+            let tag = target.tag_name().to_ascii_uppercase();
+            match element_kind(&target) {
                 InteractionKind::Click => {
-                    if !matches!(tag, DomTag::Button | DomTag::Anchor | DomTag::Input)
+                    if !matches!(tag.as_str(), "BUTTON" | "A" | "INPUT")
                         && matches!(key.as_str(), "Enter" | " ")
                     {
                         event.prevent_default();
@@ -1014,7 +1126,7 @@ impl WebDomBridge {
                 }
                 InteractionKind::Text => {
                     if key == "Enter"
-                        && tag == DomTag::Input
+                        && tag == "INPUT"
                         && !kb.is_composing()
                         && !kb.shift_key()
                         && !kb.ctrl_key()
@@ -1073,11 +1185,9 @@ impl WebDomBridge {
             .filter(|active| self.container.contains(Some(active.as_ref())))
             .and_then(|el| parse_node_id(&el));
         let had_modal = !self.modal_nodes.is_empty();
-        if self.activation_focus_pending {
-            self.settle_activation_focus();
-        }
+        self.run_focus(|machine, env| machine.before_update(env));
 
-        let (scale, scale_changed) = self.sync_viewport();
+        self.sync_viewport();
         let TreeDelta {
             upserts,
             children_ops,
@@ -1085,8 +1195,11 @@ impl WebDomBridge {
             focus_change,
         } = self.tree.apply_update_diff(update);
 
+        // Removing the focused element drops DOM focus to the body before egui's new focus is
+        // applied below, so whether the overlay had focus is read first.
+        let had_dom_focus = self.has_dom_focus();
         for (old, spec) in upserts {
-            self.upsert_node(old.as_ref(), spec, scale);
+            self.upsert_node(old.as_ref(), spec);
         }
         for (parent, children) in children_ops {
             self.set_children(parent, &children);
@@ -1096,7 +1209,7 @@ impl WebDomBridge {
         }
         let saw_focus_op = focus_change.is_some();
         if let Some(target) = focus_change
-            && (self.has_dom_focus() || self.dom_action_in_flight)
+            && (had_dom_focus || self.has_dom_focus() || self.dom_action_in_flight)
         {
             self.set_focus(target);
         }
@@ -1123,125 +1236,136 @@ impl WebDomBridge {
             }
         }
 
-        self.reconcile_text_inputs();
+        self.reconcile_inputs();
         self.sync_modal_inert();
 
         // `sync_modal_inert` marks the opener `inert`, which makes the browser drop DOM focus to
         // `document.body`. Keyboard users must therefore be moved into the dialog, and back out
         // to the opener when it closes (WAI-ARIA dialog pattern).
         let has_modal = !self.modal_nodes.is_empty();
-        if !had_modal && has_modal {
-            self.begin_modal_focus(prev_focused_id);
-        } else if had_modal && !has_modal {
-            self.modal_focus_pending = false;
-            self.restore_focus_after_modal();
+        let dom_action = self.dom_action_in_flight;
+        self.run_focus(|machine, env| {
+            machine.after_update(env, had_modal, has_modal, prev_focused_id, dom_action)
+        });
+        // The focused control was removed or disabled and nothing else took focus. A removed
+        // control drops focus to the body at once; a disabled one only at the browser's next
+        // focus fixup, so it may still hold focus here.
+        let lost_control =
+            prev_focused_id.filter(|&id| match (self.elements.get(&id), self.tree.spec(id)) {
+                (Some(el), Some(spec)) if spec.disabled => {
+                    let active = active_element_for(self.container.as_ref(), &self.document);
+                    active.as_ref() == Some(el)
+                        || (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body
+                }
+                (None, _) => (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body,
+                _ => false,
+            });
+        if lost_control.is_some() {
+            self.refocus_lost_control();
         }
-        self.settle_modal_focus();
+        if self.focus_machine.idle() {
+            self.release_placeholder_focus();
+        } else if let Some(wakeup) = self.repaint_wakeup.borrow().as_ref() {
+            // A pending focus move (waiting for controls to be mirrored) needs another update;
+            // do not rely on egui happening to repaint.
+            wakeup();
+        }
 
-        if scale_changed {
-            self.reapply_all_bounds(scale);
-        }
+        self.focus_owned_selection.retain(|_, left| {
+            *left -= 1;
+            *left > 0
+        });
         self.dom_action_in_flight = false;
     }
 
-    /// Moves focus off `document.body` after the lazy activation button was removed while it had
-    /// focus: to the first mirrored control, or the root region when there is none yet.
-    fn settle_activation_focus(&mut self) {
-        let active = active_element_for(self.container.as_ref(), &self.document);
-        if active
-            .as_ref()
-            .is_some_and(|el| self.container.contains(Some(el.as_ref())))
-        {
-            self.activation_focus_pending = false;
+    /// Runs a focus decision against the live page and carries out the move it returns.
+    fn run_focus(
+        &mut self,
+        decide: impl FnOnce(&mut FocusMachine, &DomFocusEnv<'_>) -> Option<FocusAction>,
+    ) {
+        let mut machine = std::mem::take(&mut self.focus_machine);
+        let action = decide(&mut machine, &DomFocusEnv { bridge: self });
+        self.focus_machine = machine;
+        let Some(action) = action else {
             return;
-        }
-        let target = first_focusable_within(&self.container).or_else(|| {
-            let root = self.elements.get(&self.tree.root_id()?)?.clone();
-            let _ = root.set_attribute("tabindex", "-1");
-            Some(root)
-        });
+        };
+        let (target, announce) = match action {
+            FocusAction::OverlayControl => (first_focusable_within(&self.container), true),
+            FocusAction::RootPlaceholder => {
+                let root = self
+                    .tree
+                    .root_id()
+                    .and_then(|id| self.elements.get(&id).cloned());
+                if let Some(root) = &root {
+                    mark_placeholder(root, &self.placeholder_marked);
+                }
+                (root, true)
+            }
+            FocusAction::DialogControl => (
+                self.find_top_modal_element()
+                    .and_then(|dialog| first_focusable_within(&dialog)),
+                true,
+            ),
+            FocusAction::DialogPlaceholder => {
+                let dialog = self.find_top_modal_element();
+                if let Some(dialog) = &dialog {
+                    mark_placeholder(dialog, &self.placeholder_marked);
+                }
+                (dialog, false)
+            }
+            FocusAction::Opener(id) => (self.elements.get(&id).cloned(), true),
+        };
         let Some(target) = target else {
             return;
         };
-        self.activation_focus_pending = false;
         self.focus_element(&target);
-        if let Some(id) = parse_node_id(&target) {
+        // Tell egui, which does not see focus the bridge moves itself.
+        if announce && let Some(id) = parse_node_id(&target) {
             push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
         }
     }
 
-    /// Records that a modal opened from a DOM-driven action (keyboard or a focused control), so
-    /// focus should move into it. Pointer-opened modals leave focus on the `<canvas>`.
-    fn begin_modal_focus(&mut self, opener: Option<NodeId>) {
-        if opener.is_none() && !self.dom_action_in_flight {
-            return;
+    /// Moves focus that fell to the body when its control was removed or disabled to the root
+    /// region, which `egui` then reports as focused; inside an open dialog, the dialog stands in
+    /// for the root.
+    fn refocus_lost_control(&mut self) {
+        if self.find_top_modal_element().is_some() {
+            // The root contains the open dialog; focus on it would leave the dialog.
+            self.run_focus(|_, _| Some(FocusAction::DialogPlaceholder));
+        } else {
+            self.run_focus(|_, _| Some(FocusAction::RootPlaceholder));
         }
-        self.modal_return_focus = opener;
-        self.modal_focus_pending = true;
     }
 
-    /// Completes a pending modal focus move. A dialog's controls can be mirrored in a later
-    /// update than the dialog itself, so until one of them takes focus the dialog element is
-    /// focused as a placeholder and the move is retried on each update.
-    fn settle_modal_focus(&mut self) {
-        if !self.modal_focus_pending {
+    /// Restores the `tabindex` of placeholders that no longer hold focus.
+    fn release_placeholder_focus(&mut self) {
+        if !self.placeholder_marked.replace(false) {
             return;
         }
-        let Some(modal_el) = self.find_top_modal_element() else {
-            self.modal_focus_pending = false;
+        let Ok(marked) = self.container.query_selector_all("[data-ak-placeholder]") else {
             return;
         };
         let active = active_element_for(self.container.as_ref(), &self.document);
-        if active
-            .as_ref()
-            .is_some_and(|a| *a != modal_el && modal_el.contains(Some(a.as_ref())))
-        {
-            self.modal_focus_pending = false;
-            return;
-        }
-        if let Some(target) = first_focusable_within(&modal_el) {
-            self.modal_focus_pending = false;
-            self.focus_element(&target);
-            if let Some(id) = parse_node_id(&target) {
-                push_action(&self.queue, &self.repaint_wakeup, focus_action(id));
+        for el in (0..marked.length()).filter_map(|i| marked.item(i)?.dyn_into::<Element>().ok()) {
+            if active.as_ref() == Some(&el) {
+                self.placeholder_marked.set(true);
+                continue;
             }
-        } else {
-            let _ = modal_el.set_attribute("tabindex", "-1");
-            self.focus_element(&modal_el);
+            let _ = el.remove_attribute("data-ak-placeholder");
+            let own = parse_node_id(&el)
+                .and_then(|id| self.tree.spec(id))
+                .is_some_and(|s| s.focusable && !s.disabled && !natively_focusable(s.tag));
+            if own {
+                let _ = el.set_attribute("tabindex", "0");
+            } else {
+                let _ = el.remove_attribute("tabindex");
+            }
         }
-    }
-
-    /// Returns focus to the control that opened a modal once the modal is gone, but only when
-    /// focus fell back to `document.body`, so focus the user moved elsewhere is never stolen.
-    fn restore_focus_after_modal(&mut self) {
-        let Some(prev) = self.modal_return_focus.take() else {
-            return;
-        };
-        let fell_to_body = active_element_for(self.container.as_ref(), &self.document)
-            .is_none_or(|el| el.tag_name().eq_ignore_ascii_case("BODY"));
-        if !fell_to_body {
-            return;
-        }
-        let Some(el) = self.elements.get(&prev).cloned() else {
-            return;
-        };
-        if !self
-            .tree
-            .spec(prev)
-            .is_some_and(|s| s.focusable && !s.disabled)
-        {
-            return;
-        }
-        self.focus_element(&el);
-        push_action(&self.queue, &self.repaint_wakeup, focus_action(prev));
     }
 
     pub(crate) fn realign_viewport(&mut self) {
-        self.viewport_dirty = true;
-        let (scale, scale_changed) = self.sync_viewport();
-        if scale_changed {
-            self.reapply_all_bounds(scale);
-        }
+        self.viewport_dirty.set(true);
+        self.sync_viewport();
     }
 
     pub(crate) fn destroy(&mut self) {
@@ -1251,15 +1375,16 @@ impl WebDomBridge {
         }
         *self.repaint_wakeup.borrow_mut() = None;
         self.resize_observer = None;
+        self.move_observer = None;
         self.viewport_listeners.clear();
         self.clear_modal_inert();
         self.modal_nodes.clear();
         self.modal_dirty = false;
-        self.modal_return_focus = None;
+        self.focus_machine = FocusMachine::default();
         self.dom_owned_selection.borrow_mut().clear();
         self.composing_nodes.borrow_mut().clear();
-        self.password_prev.clear();
-        self.pending_text_reconcile.clear();
+        self.password_prev.borrow_mut().clear();
+        self.pending_reconcile.clear();
         self.hoisted_children.clear();
         self.elements.clear();
         self.tree = TreeBridge::new();
@@ -1272,18 +1397,29 @@ impl WebDomBridge {
             .is_ok_and(|q| q.iter().any(|ev| ev.targets_text_state(id)))
     }
 
-    fn reconcile_text_inputs(&mut self) {
-        if self.pending_text_reconcile.is_empty() {
+    fn reconcile_inputs(&mut self) {
+        if self.pending_reconcile.is_empty() {
             return;
         }
-        let ids: Vec<NodeId> = self.pending_text_reconcile.drain().collect();
+        let ids: Vec<NodeId> = self.pending_reconcile.drain().collect();
         for id in ids {
             if self.composing_nodes.borrow().contains(&id) || self.has_pending_text_event(id) {
-                self.pending_text_reconcile.insert(id);
+                self.pending_reconcile.insert(id);
                 continue;
             }
             if let (Some(el), Some(spec)) = (self.elements.get(&id), self.tree.spec(id)) {
                 sync_text_element_value(el, spec);
+                if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
+                    sync_checked(input, spec.toggled);
+                }
+                if spec.input_type == Some("password")
+                    && let Some(value) = read_text_value(el)
+                {
+                    // The DOM value may have just been re-masked: it is the next edit's baseline.
+                    self.password_prev
+                        .borrow_mut()
+                        .insert(id, PasswordBefore::value(value));
+                }
             }
         }
     }
@@ -1300,9 +1436,14 @@ impl WebDomBridge {
         }
         self.modal_dirty = false;
         self.clear_modal_inert();
+        if let Ok(Some(old)) = self.container.query_selector("[data-ak-top-modal]") {
+            let _ = old.remove_attribute("data-ak-top-modal");
+        }
         let Some(modal_el) = self.find_top_modal_element() else {
             return;
         };
+        // Marked for the keydown listener's Tab trap, which reads the DOM, not the bridge.
+        let _ = modal_el.set_attribute("data-ak-top-modal", "");
 
         let container_el = self.container.clone();
         let mut current = modal_el;
@@ -1322,31 +1463,6 @@ impl WebDomBridge {
         }
     }
 
-    /// While a modal is open, keeps Tab / Shift+Tab focus inside it (focus trap).
-    ///
-    /// Returns the element that should take focus when `current` sits at the edge of the
-    /// dialog. `None` leaves the browser's native Tab movement alone.
-    fn modal_tab_target(&self, current: &Element, backwards: bool) -> Option<Element> {
-        let modal = self.find_top_modal_element()?;
-        let focusables: Vec<Element> = match modal.query_selector_all(FOCUSABLE_SELECTOR) {
-            Ok(list) => (0..list.length())
-                .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
-            // Nothing inside the dialog can take focus; keep it on the dialog itself.
-            let _ = modal.set_attribute("tabindex", "-1");
-            return Some(modal);
-        };
-        let index = focusables.iter().position(|el| el == current);
-        if backwards {
-            (index.is_none_or(|i| i == 0)).then(|| last.clone())
-        } else {
-            (index.is_none_or(|i| i + 1 == focusables.len())).then(|| first.clone())
-        }
-    }
-
     fn find_top_modal_element(&self) -> Option<Element> {
         if self.modal_nodes.is_empty() {
             return None;
@@ -1359,36 +1475,23 @@ impl WebDomBridge {
                 .filter(|el| self.container.contains(Some(el.as_ref())))
                 .cloned();
         }
-        let mut stack = Vec::new();
-        let mut child = self.container.first_element_child();
-        while let Some(el) = child {
-            child = el.next_element_sibling();
-            stack.push(el);
-        }
-        while let Some(el) = stack.pop() {
-            if parse_node_id(&el).is_some_and(|id| self.modal_nodes.contains(&id)) {
-                return Some(el);
-            }
-            let mut c = el.first_element_child();
-            while let Some(inner) = c {
-                c = inner.next_element_sibling();
-                stack.push(inner);
-            }
-        }
-        None
+        // Last in document order wins: a later sibling or a dialog nested inside another
+        // dialog is the one on top.
+        let list = self
+            .container
+            .query_selector_all("[aria-modal='true']")
+            .ok()?;
+        (0..list.length())
+            .rev()
+            .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+            .find(|el| parse_node_id(el).is_some_and(|id| self.modal_nodes.contains(&id)))
     }
 
-    fn reapply_all_bounds(&mut self, scale: (f64, f64)) {
-        for (id, element) in &self.elements {
-            if let Some(spec) = self.tree.spec(*id) {
-                apply_bounds(element, None, spec.bounds, scale, &mut self.bounds_buf);
-            }
-        }
-    }
-
-    fn sync_viewport(&mut self) -> ((f64, f64), bool) {
+    /// Positions the overlay over the canvas's content box and scales it from egui's physical
+    /// pixels (the canvas backing buffer) to CSS pixels with a single `transform`.
+    fn sync_viewport(&mut self) {
         if !self.activated {
-            return (self.last_scale.unwrap_or((1.0, 1.0)), false);
+            return;
         }
         let raw_dpr = self.window.device_pixel_ratio();
         let dpr = if raw_dpr > 0.0 && raw_dpr.is_finite() {
@@ -1402,19 +1505,28 @@ impl WebDomBridge {
             .and_then(|c| c.dyn_ref::<HtmlCanvasElement>())
             .map_or((0, 0), |c| (c.width(), c.height()));
 
-        if !self.viewport_dirty
+        if !self.viewport_dirty.get()
             && self.last_dpr == dpr
             && self.last_buf_size == buf_size
-            && let Some(scale) = self.last_scale
+            && self.last_scale.is_some()
+            && !self.clipped_canvas_moved()
         {
-            return (scale, false);
+            return;
         }
-        self.viewport_dirty = false;
+        self.viewport_dirty.set(false);
         self.last_dpr = dpr;
         self.last_buf_size = buf_size;
+        let Some(style) = self
+            .container
+            .dyn_ref::<HtmlElement>()
+            .map(HtmlElement::style)
+        else {
+            return;
+        };
 
         let next_scale = if let Some(canvas) = &self.canvas {
             let rect = canvas.get_bounding_client_rect();
+            self.arm_move_observer(canvas, &rect);
             let client_left = f64::from(canvas.client_left());
             let client_top = f64::from(canvas.client_top());
             let client_w = f64::from(canvas.client_width());
@@ -1434,64 +1546,216 @@ impl WebDomBridge {
                 1.0
             };
 
-            let origin_x = rect.left() + client_left * ratio_x;
-            let origin_y = rect.top() + client_top * ratio_y;
+            // egui draws into the content box, after border and padding; `client*` covers only
+            // the border, so the padding comes from the computed style.
+            let style_px = |style: &web_sys::CssStyleDeclaration, name: &str| {
+                style
+                    .get_property_value(name)
+                    .ok()
+                    .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
+            let [pad_l, pad_t, pad_r, pad_b] = match self.window.get_computed_style(canvas) {
+                Ok(Some(cs)) => [
+                    style_px(&cs, "padding-left"),
+                    style_px(&cs, "padding-top"),
+                    style_px(&cs, "padding-right"),
+                    style_px(&cs, "padding-bottom"),
+                ],
+                _ => [0.0; 4],
+            };
+            let origin_x = rect.left() + (client_left + pad_l) * ratio_x;
+            let origin_y = rect.top() + (client_top + pad_t) * ratio_y;
             let content_w = if client_w > 0.0 {
-                client_w * ratio_x
+                (client_w - pad_l - pad_r).max(0.0) * ratio_x
             } else {
                 rect.width()
             };
             let content_h = if client_h > 0.0 {
-                client_h * ratio_y
+                (client_h - pad_t - pad_b).max(0.0) * ratio_y
             } else {
                 rect.height()
             };
 
+            // eframe maps a pointer to `(clientX - content left) / zoom` points, and egui reports
+            // bounds as `points * zoom * devicePixelRatio`, so 1 / dpr is the exact inverse. The
+            // canvas buffer ratio is only close to it: it is rounded and can differ from the DPR.
+            let (scale_x, scale_y) = (1.0 / dpr, 1.0 / dpr);
+
+            // The overlay's own box is in physical pixels; the transform brings it back to
+            // the canvas's content size in CSS pixels.
             let prev = self.last_canvas_rect;
-            let next_rect = (origin_x, origin_y, content_w, content_h);
+            let next_rect = (origin_x, origin_y, content_w / scale_x, content_h / scale_y);
             if prev != Some(next_rect) {
                 self.last_canvas_rect = Some(next_rect);
-                if let Some(html) = self.container.dyn_ref::<HtmlElement>() {
-                    let style = html.style();
-                    if prev.is_none_or(|p| p.0 != origin_x || p.1 != origin_y) {
-                        let _ = set_px(&style, &mut self.bounds_buf, "left", origin_x);
-                        let _ = set_px(&style, &mut self.bounds_buf, "top", origin_y);
-                    }
-                    if prev.is_none_or(|p| p.2 != content_w || p.3 != content_h) {
-                        let _ = set_px(&style, &mut self.bounds_buf, "width", content_w);
-                        let _ = set_px(&style, &mut self.bounds_buf, "height", content_h);
-                    }
+                if prev.is_none_or(|p| p.2 != next_rect.2 || p.3 != next_rect.3) {
+                    let _ = set_px(&style, &mut self.bounds_buf, "width", next_rect.2);
+                    let _ = set_px(&style, &mut self.bounds_buf, "height", next_rect.3);
                 }
             }
-
-            let buf_w = f64::from(buf_size.0);
-            let buf_h = f64::from(buf_size.1);
-            let scale_x = if buf_w > 0.0 && content_w > 0.0 {
-                content_w / buf_w
-            } else {
-                1.0 / dpr
-            };
-            let scale_y = if buf_h > 0.0 && content_h > 0.0 {
-                content_h / buf_h
-            } else {
-                1.0 / dpr
-            };
+            self.place_overlay(&style, next_rect, (scale_x, scale_y));
             (scale_x, scale_y)
         } else {
             (1.0 / dpr, 1.0 / dpr)
         };
 
-        let scale_changed = self.last_scale != Some(next_scale);
-        self.last_scale = Some(next_scale);
-        (next_scale, scale_changed)
+        if self.last_scale != Some(next_scale) {
+            self.last_scale = Some(next_scale);
+            if self.canvas.is_none() {
+                // Fill the viewport: its size in physical pixels, scaled back by the transform.
+                let _ = style.set_property("width", &format!("{}%", 100.0 / next_scale.0));
+                let _ = style.set_property("height", &format!("{}%", 100.0 / next_scale.1));
+                let _ = style.set_property(
+                    "transform",
+                    &format!("scale({}, {})", next_scale.0, next_scale.1),
+                );
+            }
+        }
     }
 
-    fn upsert_node(
+    /// Puts the overlay's on-screen box at `(left, top)` with its CSS size `(width, height)`
+    /// scaled by `scale`. An ancestor's CSS `zoom` or scaling transform multiplies the overlay's
+    /// own `left`, `top` and transform, and a transformed, filtered or contained ancestor
+    /// becomes its containing block, so measure where it landed and solve for both.
+    fn place_overlay(
         &mut self,
-        old_spec: Option<&DomNodeSpec>,
-        spec: DomNodeSpec,
-        scale: (f64, f64),
+        style: &web_sys::CssStyleDeclaration,
+        (left, top, width, height): (f64, f64, f64, f64),
+        (scale_x, scale_y): (f64, f64),
     ) {
+        let written = match self.overlay_written {
+            Some(w) => w,
+            None => {
+                let first = [left, top, scale_x, scale_y];
+                self.write_overlay_placement(style, None, first);
+                first
+            }
+        };
+        let [lx, ly, tx, ty] = written;
+        let placed = self.container.get_bounding_client_rect();
+        let factor = |on_screen: f64, css: f64| {
+            let f = on_screen / css;
+            if css > 0.0 && on_screen > 0.0 && f.is_finite() {
+                f
+            } else {
+                1.0
+            }
+        };
+        let ex = factor(placed.width(), width * tx);
+        let ey = factor(placed.height(), height * ty);
+        // The containing block's origin on screen, then the values that land on target.
+        let (cb_x, cb_y) = (placed.left() - ex * lx, placed.top() - ey * ly);
+        let next = [
+            (left - cb_x) / ex,
+            (top - cb_y) / ey,
+            scale_x / ex,
+            scale_y / ey,
+        ];
+        self.write_overlay_placement(style, Some(written), next);
+    }
+
+    fn write_overlay_placement(
+        &mut self,
+        style: &web_sys::CssStyleDeclaration,
+        old: Option<[f64; 4]>,
+        next: [f64; 4],
+    ) {
+        let changed =
+            |i: usize| old.is_none_or(|o| (o[i] - next[i]).abs() > 1e-4 * o[i].abs().max(1.0));
+        if changed(0) {
+            let _ = set_px(style, &mut self.bounds_buf, "left", next[0]);
+        }
+        if changed(1) {
+            let _ = set_px(style, &mut self.bounds_buf, "top", next[1]);
+        }
+        if changed(2) || changed(3) {
+            let _ = style.set_property("transform", &format!("scale({}, {})", next[2], next[3]));
+        }
+        self.overlay_written = Some(match old {
+            // Keep what is really written for values that did not change enough to rewrite.
+            Some(o) => [
+                if changed(0) { next[0] } else { o[0] },
+                if changed(1) { next[1] } else { o[1] },
+                if changed(2) || changed(3) {
+                    next[2]
+                } else {
+                    o[2]
+                },
+                if changed(2) || changed(3) {
+                    next[3]
+                } else {
+                    o[3]
+                },
+            ],
+            None => next,
+        });
+    }
+
+    /// While an ancestor clips the canvas the move observer has blind spots: a move back toward
+    /// the hidden side can leave the visible ratio unchanged. Compare the rect on each update
+    /// then. shortcut: such a move while egui is idle is caught at the next update only.
+    fn clipped_canvas_moved(&self) -> bool {
+        let (Some(mo), Some(canvas)) = (&self.move_observer, &self.canvas) else {
+            return false;
+        };
+        if mo.state.threshold.get() >= 1.0 {
+            return false;
+        }
+        let r = canvas.get_bounding_client_rect();
+        mo.state.armed_rect.get() != Some((r.left(), r.top(), r.width(), r.height()))
+    }
+
+    fn arm_move_observer(&self, canvas: &Element, rect: &web_sys::DomRect) {
+        let Some(mo) = &self.move_observer else {
+            return;
+        };
+        if let Some(old) = mo.state.current.borrow_mut().take() {
+            old.disconnect();
+        }
+        let Some(root) = self.document.document_element() else {
+            return;
+        };
+        if !(rect.width() > 0.0 && rect.height() > 0.0) {
+            return;
+        }
+        let (vw, vh) = (
+            f64::from(root.client_width()),
+            f64::from(root.client_height()),
+        );
+        let margin = format!(
+            "{}px {}px {}px {}px",
+            -rect.top().floor(),
+            -(vw - rect.right()).floor(),
+            -(vh - rect.bottom()).floor(),
+            -rect.left().floor()
+        );
+        let init = IntersectionObserverInit::new();
+        init.set_root_margin(&margin);
+        // Just under a clipped ratio, so a browser that computes the ratio fractionally lower
+        // still starts above the threshold and fires when a move lowers it.
+        let expected = mo.state.threshold.get().clamp(f64::MIN_POSITIVE, 1.0);
+        let threshold = if expected < 1.0 {
+            (expected - 1e-4).max(f64::MIN_POSITIVE)
+        } else {
+            1.0
+        };
+        init.set_threshold_f64(threshold);
+        mo.state
+            .armed_rect
+            .set(Some((rect.left(), rect.top(), rect.width(), rect.height())));
+        // The document's own viewport, so the margin also applies inside an iframe.
+        let _ = js_sys::Reflect::set(&init, &"root".into(), &self.document);
+        if let Ok(observer) =
+            IntersectionObserver::new_with_options(mo.closure.as_ref().unchecked_ref(), &init)
+        {
+            mo.state.first.set(true);
+            observer.observe(canvas);
+            *mo.state.current.borrow_mut() = Some(observer);
+        }
+    }
+
+    fn upsert_node(&mut self, old_spec: Option<&DomNodeSpec>, spec: DomNodeSpec) {
         let id = spec.id;
         let is_active_modal = spec.modal && !spec.disabled;
         if is_active_modal {
@@ -1502,13 +1766,17 @@ impl WebDomBridge {
             self.modal_dirty = true;
         }
         if spec.input_type != Some("password") {
-            self.password_prev.remove(&id);
+            self.password_prev.borrow_mut().remove(&id);
         }
 
         let desired_tag = element_tag_name(&spec);
         let tag_changed = old_spec.is_some_and(|old| element_tag_name(old) != desired_tag);
 
         let created = tag_changed || !self.elements.contains_key(&id);
+        if tag_changed && !self.modal_nodes.is_empty() {
+            // The replacement element does not inherit `inert`; recompute the modal background.
+            self.modal_dirty = true;
+        }
         let element = if created {
             let Ok(new_el) = self.document.create_element(desired_tag) else {
                 return;
@@ -1527,7 +1795,9 @@ impl WebDomBridge {
                 if let Some(parent) = old_el.parent_node() {
                     let _ = parent.replace_child(&new_el, &old_el);
                 }
-                while let Some(child) = old_el.first_child() {
+                // Move only mirrored child elements: the old element's text belongs to its old
+                // tag, and a non-text tag would never overwrite it.
+                while let Some(child) = old_el.first_element_child() {
                     let _ = new_el.append_child(&child);
                 }
             }
@@ -1547,18 +1817,28 @@ impl WebDomBridge {
             self.hoisted_children.get(&id).map(Vec::as_slice),
             self.bridge_id,
         );
+        if !skip_text_sync
+            && spec.input_type == Some("password")
+            && let Some(value) = read_text_value(&element)
+        {
+            // The DOM value may have just been re-masked: it is the next edit's baseline.
+            self.password_prev
+                .borrow_mut()
+                .insert(id, PasswordBefore::value(value));
+        }
         if attr_old.is_none_or(|o| o.bounds != spec.bounds) {
             apply_bounds(
                 &element,
                 attr_old.and_then(|o| o.bounds),
                 spec.bounds,
-                scale,
                 &mut self.bounds_buf,
             );
         }
 
         let dom_owned = if !skip_text_sync {
+            // `|` (not `||`): both flags are consumed.
             self.dom_owned_selection.borrow_mut().remove(&id)
+                | self.focus_owned_selection.remove(&id).is_some()
         } else {
             false
         };
@@ -1642,6 +1922,13 @@ impl WebDomBridge {
             return;
         }
 
+        // Parent switched from a leaf tag: its children now nest normally (moved below).
+        if self.hoisted_children.remove(&parent).is_some()
+            && let Some(parent_spec) = self.tree.spec(parent)
+        {
+            sync_disclosure_attrs(&parent_el, parent_spec, None, self.bridge_id);
+        }
+
         let parent_node: &web_sys::Node = parent_el.as_ref();
         let expected: Vec<&web_sys::Node> = children
             .iter()
@@ -1671,16 +1958,14 @@ impl WebDomBridge {
         if self.modal_nodes.remove(&id) {
             self.modal_dirty = true;
         }
-        self.password_prev.remove(&id);
+        self.password_prev.borrow_mut().remove(&id);
         self.dom_owned_selection.borrow_mut().remove(&id);
         self.composing_nodes.borrow_mut().remove(&id);
-        self.pending_text_reconcile.remove(&id);
+        self.pending_reconcile.remove(&id);
         if self.deferred_focus_target == Some(id) {
             self.deferred_focus_target = None;
         }
-        if self.modal_return_focus == Some(id) {
-            self.modal_return_focus = None;
-        }
+        self.focus_machine.forget(id);
         if let Some(old_hoisted) = self.hoisted_children.remove(&id) {
             let container_node: &web_sys::Node = self.container.as_ref();
             for child_id in old_hoisted {
@@ -1753,29 +2038,215 @@ impl WebDomBridge {
     }
 }
 
+/// Updates a DOM-focused text field keeps its DOM selection against egui's focus-gain reset.
+/// egui 0.37 / 0.35 reset the cursor in the first update after focus, egui 0.36 in the second.
+const FOCUS_SELECTION_UPDATES: u8 = 3;
+
+/// [`FocusEnv`] backed by the live page.
+struct DomFocusEnv<'a> {
+    bridge: &'a WebDomBridge,
+}
+
+impl FocusEnv for DomFocusEnv<'_> {
+    fn focus_at(&self) -> FocusAt {
+        let bridge = self.bridge;
+        let Some(active) = active_element_for(bridge.container.as_ref(), &bridge.document)
+            .filter(|a| !a.tag_name().eq_ignore_ascii_case("BODY"))
+        else {
+            return FocusAt::Body;
+        };
+        if !bridge.container.contains(Some(active.as_ref())) {
+            return FocusAt::Outside;
+        }
+        if let Some(dialog) = bridge.find_top_modal_element() {
+            if active == dialog {
+                return FocusAt::OnDialog;
+            }
+            if dialog.contains(Some(active.as_ref())) {
+                return FocusAt::InDialog;
+            }
+        }
+        FocusAt::Overlay {
+            inert: active.closest("[inert]").ok().flatten().is_some(),
+        }
+    }
+
+    fn has_dialog(&self) -> bool {
+        self.bridge.find_top_modal_element().is_some()
+    }
+
+    fn dialog_has_control(&self) -> bool {
+        self.bridge
+            .find_top_modal_element()
+            .and_then(|dialog| first_focusable_within(&dialog))
+            .is_some()
+    }
+
+    fn overlay_has_control(&self) -> bool {
+        first_focusable_within(&self.bridge.container).is_some()
+    }
+
+    fn has_root(&self) -> bool {
+        self.bridge
+            .tree
+            .root_id()
+            .is_some_and(|id| self.bridge.elements.contains_key(&id))
+    }
+
+    fn can_focus(&self, node: NodeId) -> bool {
+        self.bridge.elements.contains_key(&node)
+            && self
+                .bridge
+                .tree
+                .spec(node)
+                .is_some_and(|s| s.focusable && !s.disabled)
+    }
+}
+
+/// How the element's node is operated, from the `data-ak-kind` stamp.
+fn element_kind(element: &Element) -> InteractionKind {
+    InteractionKind::from_attr(element.get_attribute("data-ak-kind").as_deref())
+}
+
+/// An editable text field (a read-only one is left alone).
+fn element_is_editable_text(element: &Element) -> bool {
+    element_kind(element) == InteractionKind::Text && !element.has_attribute("readonly")
+}
+
+fn element_is_password(element: &Element) -> bool {
+    element.get_attribute("type").as_deref() == Some("password")
+}
+
+/// The element supports the selection API (`email` and `number` inputs throw).
+fn element_supports_selection(element: &Element) -> bool {
+    element.tag_name().eq_ignore_ascii_case("TEXTAREA")
+        || (element.tag_name().eq_ignore_ascii_case("INPUT")
+            && matches!(
+                element.get_attribute("type").as_deref(),
+                None | Some("text" | "search" | "url" | "password")
+            ))
+}
+
+/// Commits a text field's DOM value to egui and stores the next password baseline.
+fn commit_from_dom(
+    target: &Element,
+    node_id: NodeId,
+    passwords: &RefCell<HashMap<NodeId, PasswordBefore>>,
+    dom_owned: &RefCell<HashSet<NodeId>>,
+    queue: &ActionQueue,
+    wakeup: &RepaintWakeup,
+) {
+    let prev = element_is_password(target).then(|| {
+        passwords
+            .borrow()
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default()
+    });
+    if let Some(next) = commit_text_value(target, node_id, prev.as_ref(), dom_owned, queue, wakeup)
+    {
+        passwords
+            .borrow_mut()
+            .insert(node_id, PasswordBefore::value(next));
+    }
+}
+
+/// Lets a normally unfocusable dialog or root element hold focus until a real control can.
+fn mark_placeholder(element: &Element, marked: &Cell<bool>) {
+    let _ = element.set_attribute("tabindex", "-1");
+    let _ = element.set_attribute("data-ak-placeholder", "");
+    marked.set(true);
+}
+
+/// While a modal is open, keeps Tab / Shift+Tab focus inside it (focus trap).
+///
+/// Returns the element that should take focus when `current` sits at the edge of the top
+/// dialog. `None` leaves the browser's native Tab movement alone.
+fn tab_trap_target(
+    container: &Element,
+    current: &Element,
+    backwards: bool,
+    marked: &Cell<bool>,
+) -> Option<Element> {
+    let modal = container
+        .query_selector("[data-ak-top-modal]")
+        .ok()
+        .flatten()?;
+    let focusables: Vec<Element> = match modal.query_selector_all(FOCUSABLE_SELECTOR) {
+        Ok(list) => (0..list.length())
+            .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
+        // Nothing inside the dialog can take focus; keep it on the dialog itself.
+        mark_placeholder(&modal, marked);
+        return Some(modal);
+    };
+    let index = focusables.iter().position(|el| el == current);
+    if backwards {
+        (index.is_none_or(|i| i == 0)).then(|| last.clone())
+    } else {
+        (index.is_none_or(|i| i + 1 == focusables.len())).then(|| first.clone())
+    }
+}
+
+/// Shift+Tab from a focus placeholder (the root region holding focus that egui gave up) goes to
+/// its last control, as egui gives Shift+Tab with nothing focused to its last widget. Tab already
+/// reaches the first control natively, since the placeholder contains them all.
+fn placeholder_shift_tab_target(current: &Element, backwards: bool) -> Option<Element> {
+    if !backwards || !current.has_attribute("data-ak-placeholder") {
+        return None;
+    }
+    keyboard_focusables(current).pop()
+}
+
 /// Selector for keyboard-focusable mirrored controls, used for dialog focus entry and trapping.
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([aria-disabled='true']), \
      input:not([disabled]):not([type='hidden']):not([aria-disabled='true']), \
      select:not([disabled]), textarea:not([disabled]), a[href], \
      [tabindex]:not([tabindex='-1']):not([aria-disabled='true'])";
 
+/// The keyboard-focusable elements of `container` outside `inert` subtrees, in document order.
+fn keyboard_focusables(container: &Element) -> Vec<Element> {
+    let Ok(list) = container.query_selector_all(FOCUSABLE_SELECTOR) else {
+        return Vec::new();
+    };
+    (0..list.length())
+        .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+        .filter(|el| el.closest("[inert]").ok().flatten().is_none())
+        .collect()
+}
+
 /// First keyboard-focusable descendant of a dialog, in document order.
 fn first_focusable_within(root: &Element) -> Option<Element> {
     root.query_selector(FOCUSABLE_SELECTOR).ok().flatten()
 }
 
+/// Queues the DOM text of `target` for egui. Returns the new DOM value for password fields,
+/// which the caller stores as the next diff baseline.
 fn commit_text_value(
-    new_val: &str,
+    target: &Element,
     id: NodeId,
-    prev_pw: Option<&str>,
+    prev_pw: Option<&PasswordBefore>,
     owned_selection: &RefCell<HashSet<NodeId>>,
     queue: &ActionQueue,
     wakeup: &RepaintWakeup,
 ) -> Option<String> {
+    let new_val = read_text_value(target)?;
     if let Some(prev) = prev_pw
         && new_val.chars().any(is_password_mask_char)
     {
-        let (anchor_utf16, focus_utf16, inserted) = password_diff_utf16(prev, new_val);
+        let caret = read_dom_selection(target).map(|(anchor, focus)| anchor.max(focus));
+        // The exact edit from `beforeinput`'s selection; the value diff is only a fallback
+        // (IME, drag and drop, or a missing snapshot).
+        let (anchor_utf16, focus_utf16, inserted) = prev
+            .selection
+            .zip(caret)
+            .and_then(|(before, caret)| {
+                exact_edit_utf16(&prev.value, &new_val, before, caret, prev.data.as_deref())
+            })
+            .unwrap_or_else(|| password_diff_utf16(&prev.value, &new_val, caret));
         push_text_event(
             queue,
             wakeup,
@@ -1788,20 +2259,21 @@ fn commit_text_value(
             },
             false,
         );
-        return Some(new_val.to_owned());
+        return Some(new_val);
     }
     owned_selection.borrow_mut().insert(id);
+    let next_prev = prev_pw.map(|_| new_val.clone());
     push_text_event(
         queue,
         wakeup,
         id,
         PendingDomEvent::SetValue {
             target_node: id,
-            value: new_val.to_owned(),
+            value: new_val,
         },
         true,
     );
-    prev_pw.map(|_| new_val.to_owned())
+    next_prev
 }
 
 fn parse_node_id(element: &Element) -> Option<NodeId> {
@@ -2009,20 +2481,6 @@ fn push_text_event(
     }
 }
 
-fn safe_href(url: Option<&str>) -> &str {
-    match url {
-        Some(u)
-            if u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://")
-                || u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://")
-                || u.len() >= 7 && u[..7].eq_ignore_ascii_case("mailto:")
-                || u.starts_with('#') =>
-        {
-            u
-        }
-        _ => "#",
-    }
-}
-
 /// Single-byte glyph used for masked characters inside the DOM `<input type="password">`.
 const DOM_PASSWORD_MASK: char = '*';
 
@@ -2050,26 +2508,80 @@ fn dom_password_mask(val: &str) -> String {
         .collect()
 }
 
-fn password_diff_utf16(old: &str, new: &str) -> (usize, usize, String) {
+/// The exact edit `(start, end, inserted)` in UTF-16 units, from the selection `before` the
+/// edit and the caret after it.
+///
+/// Typing, pasting, replacing a selection and deleting all keep the text before the earlier
+/// of the selection start and the new caret, and the text after the new caret. What lies
+/// between in the new value replaced the rest of the old one. Returns `None` when the values
+/// contradict that (IME, drag and drop), or the inserted text disagrees with `data`.
+fn exact_edit_utf16(
+    old: &str,
+    new: &str,
+    before: (usize, usize),
+    caret: usize,
+    data: Option<&str>,
+) -> Option<(usize, usize, String)> {
+    let old_u16: Vec<u16> = old.encode_utf16().collect();
+    let new_u16: Vec<u16> = new.encode_utf16().collect();
+    let (sel_start, sel_end) = before;
+    if sel_start > sel_end || sel_end > old_u16.len() || caret > new_u16.len() {
+        return None;
+    }
+    let prefix = sel_start.min(caret);
+    let suffix = new_u16.len() - caret;
+    let old_end = old_u16.len().checked_sub(suffix)?;
+    if old_end < prefix
+        || old_u16[..prefix] != new_u16[..prefix]
+        || old_u16[old_end..] != new_u16[caret..]
+    {
+        return None;
+    }
+    let inserted = String::from_utf16(&new_u16[prefix..caret]).ok()?;
+    if data.is_some_and(|d| d != inserted) {
+        return None;
+    }
+    Some((prefix, old_end, inserted))
+}
+
+/// Diffs two masked password values into `(start, end, inserted)` UTF-16 replacement data.
+///
+/// `caret` is the DOM caret after the edit. Typing, pasting and deleting leave the text after
+/// the caret untouched, which pins where the edit ends; without it a run of identical mask
+/// glyphs (e.g. typing `*` between `*`s) would be misread as an edit at the end.
+fn password_diff_utf16(old: &str, new: &str, caret: Option<usize>) -> (usize, usize, String) {
     let old_u16: Vec<u16> = old.encode_utf16().collect();
     let new_u16: Vec<u16> = new.encode_utf16().collect();
     let min_len = old_u16.len().min(new_u16.len());
+    let caret_suffix = caret
+        .and_then(|c| new_u16.len().checked_sub(c))
+        .filter(|&s| s <= min_len && old_u16[old_u16.len() - s..] == new_u16[new_u16.len() - s..]);
+    let prefix_limit = min_len - caret_suffix.unwrap_or(0);
     let mut prefix = 0;
-    while prefix < min_len && old_u16[prefix] == new_u16[prefix] {
+    while prefix < prefix_limit && old_u16[prefix] == new_u16[prefix] {
         prefix += 1;
     }
-    let mut suffix = 0;
-    while prefix + suffix < min_len
-        && old_u16[old_u16.len() - 1 - suffix] == new_u16[new_u16.len() - 1 - suffix]
-    {
-        suffix += 1;
+    // Never end the shared prefix or suffix inside a surrogate pair: emoji that share a high
+    // surrogate (e.g. U+1F600 and U+1F601) would otherwise leave a lone half to insert.
+    let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
+    let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
+    if prefix > 0 && is_high(new_u16[prefix - 1]) {
+        prefix -= 1;
+    }
+    let mut suffix = caret_suffix.unwrap_or_else(|| {
+        let mut suffix = 0;
+        while prefix + suffix < min_len
+            && old_u16[old_u16.len() - 1 - suffix] == new_u16[new_u16.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        suffix
+    });
+    if suffix > 0 && is_low(new_u16[new_u16.len() - suffix]) {
+        suffix -= 1;
     }
     let inserted = String::from_utf16_lossy(&new_u16[prefix..new_u16.len() - suffix]);
     (prefix, old_u16.len() - suffix, inserted)
-}
-
-fn dom_element_id(bridge_id: u64, node_id: NodeId) -> String {
-    format!("egui-ak-{bridge_id}-{}", node_id.0)
 }
 
 fn is_leaf_tag(tag: DomTag) -> bool {
@@ -2079,67 +2591,15 @@ fn is_leaf_tag(tag: DomTag) -> bool {
     )
 }
 
-fn effective_role_for(spec: &DomNodeSpec) -> Option<&'static str> {
-    let base_role = match spec.aria_role {
-        Some("meter" | "scrollbar") if spec.numeric_value.is_none() => None,
-        other => other,
-    };
-    if base_role.is_none()
-        && spec.tag == DomTag::Div
-        && (spec.label.is_some() || spec.description.is_some())
-    {
-        Some("group")
-    } else {
-        base_role
-    }
-}
-
-/// Accessible name written to `aria-label`: the explicit label, else a role-based fallback.
-fn accessible_name(spec: &DomNodeSpec) -> Option<&str> {
-    spec.label
-        .as_deref()
-        .or_else(|| match effective_role_for(spec) {
-            Some("dialog") => Some("Dialog"),
-            Some("alertdialog") => Some("Alert dialog"),
-            Some("progressbar") => Some("Progress"),
-            Some("listbox") => Some("Options"),
-            Some("combobox") => spec
-                .value
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(Some("Select")),
-            Some("spinbutton") => Some("Numeric input"),
-            _ => None,
-        })
-}
-
 fn sync_disclosure_attrs(
     element: &Element,
     spec: &DomNodeSpec,
     hoisted: Option<&[NodeId]>,
     bridge_id: u64,
 ) {
-    let effective_role = effective_role_for(spec);
-    let hoisted = hoisted.filter(|children| !children.is_empty());
-    let expanded = if hoisted.is_some() {
-        Some("true")
-    } else if let Some(exp) = spec.expanded {
-        Some(if exp { "true" } else { "false" })
-    } else if effective_role == Some("combobox") {
-        Some("false")
-    } else {
-        None
-    };
-    set_optional_attr(element, "aria-expanded", expanded);
-
-    let controls = hoisted.map(|children| {
-        children
-            .iter()
-            .map(|child_id| dom_element_id(bridge_id, *child_id))
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
-    set_optional_attr(element, "aria-controls", controls.as_deref());
+    for (name, value) in disclosure(spec, hoisted, bridge_id) {
+        set_optional_attr(element, name, value.as_deref());
+    }
 }
 
 fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
@@ -2153,10 +2613,37 @@ fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
                 // per UTF-8 byte, so egui's 3-byte bullets would be read as three glyphs each.
                 let masked = dom_password_mask(val);
                 let current = input_el.value();
-                if current.chars().count() != masked.chars().count()
-                    || (masked.is_empty() && !current.is_empty())
-                {
+                if current != masked {
+                    // Re-mask typed characters, which would otherwise stay in the DOM as
+                    // plaintext while the character count matches. Setting the value moves the
+                    // caret to the end, so restore the selection by character index: a raw
+                    // emoji is two UTF-16 units but its mask is one.
+                    // Only a focused field's selection needs restoring, and WebKit focuses a
+                    // field when `setSelectionRange` is called with nothing else focused.
+                    let focused = element
+                        .owner_document()
+                        .and_then(|doc| active_element_for(element.as_ref(), &doc))
+                        .is_some_and(|active| active == *element);
+                    let selection = focused.then(|| selection_fields(element)).flatten();
                     input_el.set_value(&masked);
+                    if let Some((Some(start), Some(end), dir)) = selection {
+                        let to_mask = |offset: u32| {
+                            let mut units = 0;
+                            let index = current
+                                .chars()
+                                .take_while(|c| {
+                                    units += c.len_utf16();
+                                    units <= offset as usize
+                                })
+                                .count();
+                            u32::try_from(index).unwrap_or(u32::MAX)
+                        };
+                        let _ = input_el.set_selection_range_with_direction(
+                            to_mask(start),
+                            to_mask(end),
+                            dir.as_deref().unwrap_or("none"),
+                        );
+                    }
                 }
             } else if input_el.value() != val {
                 input_el.set_value(val);
@@ -2170,6 +2657,17 @@ fn sync_text_element_value(element: &Element, spec: &DomNodeSpec) {
     }
 }
 
+fn sync_checked(input: &HtmlInputElement, toggled: Option<Toggled>) {
+    let mixed = toggled == Some(Toggled::Mixed);
+    let checked = toggled == Some(Toggled::True);
+    if input.indeterminate() != mixed {
+        input.set_indeterminate(mixed);
+    }
+    if input.checked() != checked {
+        input.set_checked(checked);
+    }
+}
+
 fn apply_dom_attributes(
     element: &Element,
     old: Option<&DomNodeSpec>,
@@ -2178,334 +2676,20 @@ fn apply_dom_attributes(
     hoisted: Option<&[NodeId]>,
     bridge_id: u64,
 ) {
-    let effective_role = effective_role_for(spec);
-    let old_effective_role = old.and_then(effective_role_for);
-    let role_changed = old.is_none_or(|_| old_effective_role != effective_role);
-    let supports_range_aria = matches!(
-        effective_role,
-        Some("slider" | "spinbutton" | "progressbar" | "scrollbar" | "meter")
-    ) || matches!(spec.input_type, Some("range" | "number"));
-
-    if role_changed {
-        set_optional_attr(element, "role", effective_role);
-    }
-    // Only rewrite `aria-label` when the accessible name really changes. Rewriting it on every
-    // value change (e.g. each keystroke in a text field) makes Chromium report a name change,
-    // which screen readers announce again, for example as "blank" after Backspace.
-    if role_changed || old.is_none_or(|o| accessible_name(o) != accessible_name(spec)) {
-        set_optional_attr(element, "aria-label", accessible_name(spec));
-    }
-    if old.is_none_or(|o| o.description != spec.description) {
-        set_optional_attr(element, "aria-description", spec.description.as_deref());
-    }
-    if old.is_none_or(|o| o.placeholder != spec.placeholder) {
-        set_optional_attr(element, "placeholder", spec.placeholder.as_deref());
-    }
-    if role_changed
-        || old.is_none_or(|o| {
-            o.input_type != spec.input_type
-                || o.numeric_value != spec.numeric_value
-                || o.value != spec.value
-        })
-    {
-        set_optional_attr(
-            element,
-            "aria-valuetext",
-            supports_range_aria
-                .then(|| spec.numeric_value.and(spec.value.as_deref()))
-                .flatten(),
-        );
+    // Attributes: compute the full managed set for the old and new spec and write the
+    // difference, so no attribute depends on a hand-written list of what it reads.
+    let new_attrs = dom_attributes(spec, hoisted, bridge_id);
+    let old_attrs = old.map(|o| dom_attributes(o, hoisted, bridge_id));
+    for (name, value) in attribute_changes(old_attrs.as_ref(), &new_attrs) {
+        set_optional_attr(element, name, value);
     }
 
-    if old.is_none_or(|o| o.heading_level != spec.heading_level) {
-        let heading_level = spec.heading_level.map(|n| n.to_string());
-        set_optional_attr(element, "aria-level", heading_level.as_deref());
-    }
-    if old.is_none_or(|o| o.modal != spec.modal) {
-        set_optional_attr(element, "aria-modal", spec.modal.then_some("true"));
-    }
-    if old.is_none_or(|o| o.live != spec.live) {
-        let live = match spec.live {
-            Some(Live::Polite) => Some("polite"),
-            Some(Live::Assertive) => Some("assertive"),
-            _ => None,
-        };
-        set_optional_attr(element, "aria-live", live);
-    }
-    if old.is_none_or(|o| o.tag != spec.tag) {
-        set_optional_attr(
-            element,
-            "aria-multiline",
-            (spec.tag == DomTag::TextArea).then_some("true"),
-        );
-    }
-    if old.is_none_or(|o| o.required != spec.required) {
-        set_optional_attr(element, "aria-required", spec.required.then_some("true"));
-    }
-    if old.is_none_or(|o| o.invalid != spec.invalid) {
-        let invalid = spec.invalid.map(|inv| match inv {
-            Invalid::True => "true",
-            Invalid::Grammar => "grammar",
-            Invalid::Spelling => "spelling",
-        });
-        set_optional_attr(element, "aria-invalid", invalid);
-    }
-    if old.is_none_or(|o| o.auto_complete != spec.auto_complete) {
-        // Only emitted when the application explicitly sets an AccessKit autocomplete mode.
-        let autocomplete = matches!(spec.tag, DomTag::Input | DomTag::TextArea)
-            .then_some(spec.auto_complete)
-            .flatten();
-        set_optional_attr(element, "aria-autocomplete", autocomplete);
-    }
-    if old.is_none_or(|o| o.error_message != spec.error_message) {
-        let err_id = spec.error_message.map(|id| dom_element_id(bridge_id, id));
-        set_optional_attr(element, "aria-errormessage", err_id.as_deref());
-    }
-    if old.is_none_or(|o| o.described_by != spec.described_by) {
-        if spec.described_by.is_empty() {
-            let _ = element.remove_attribute("aria-describedby");
-        } else {
-            let mut ids = String::new();
-            for (i, id) in spec.described_by.iter().enumerate() {
-                if i > 0 {
-                    ids.push(' ');
-                }
-                let _ = write!(ids, "{}", dom_element_id(bridge_id, *id));
-            }
-            let _ = element.set_attribute("aria-describedby", &ids);
-        }
-    }
-    if old.is_none_or(|o| o.active_descendant != spec.active_descendant) {
-        let active_id = spec
-            .active_descendant
-            .map(|id| dom_element_id(bridge_id, id));
-        set_optional_attr(element, "aria-activedescendant", active_id.as_deref());
-    }
-    if old.is_none_or(|o| o.orientation != spec.orientation) {
-        let orientation = spec.orientation.map(|o| match o {
-            Orientation::Horizontal => "horizontal",
-            Orientation::Vertical => "vertical",
-        });
-        set_optional_attr(element, "aria-orientation", orientation);
-    }
-    if old.is_none_or(|o| o.position_in_set != spec.position_in_set) {
-        let pos = spec
-            .position_in_set
-            .and_then(|p| p.checked_add(1))
-            .map(|p| p.to_string());
-        set_optional_attr(element, "aria-posinset", pos.as_deref());
-    }
-    if old.is_none_or(|o| o.size_of_set != spec.size_of_set) {
-        let size = spec.size_of_set.map(|s| s.to_string());
-        set_optional_attr(element, "aria-setsize", size.as_deref());
-    }
-    if old.is_none_or(|o| o.row_count != spec.row_count) {
-        let count = spec.row_count.map(|c| c.to_string());
-        set_optional_attr(element, "aria-rowcount", count.as_deref());
-    }
-    if old.is_none_or(|o| o.column_count != spec.column_count) {
-        let count = spec.column_count.map(|c| c.to_string());
-        set_optional_attr(element, "aria-colcount", count.as_deref());
-    }
-    if old.is_none_or(|o| o.row_index != spec.row_index) {
-        let idx = spec
-            .row_index
-            .and_then(|r| r.checked_add(1))
-            .map(|r| r.to_string());
-        set_optional_attr(element, "aria-rowindex", idx.as_deref());
-    }
-    if old.is_none_or(|o| o.column_index != spec.column_index) {
-        let idx = spec
-            .column_index
-            .and_then(|c| c.checked_add(1))
-            .map(|c| c.to_string());
-        set_optional_attr(element, "aria-colindex", idx.as_deref());
-    }
-
-    if old.is_none_or(|o| o.input_type != spec.input_type || o.tag != spec.tag) {
-        if let Some(input_type) = spec.input_type {
-            let _ = element.set_attribute("type", input_type);
-        } else if spec.tag == DomTag::Button {
-            let _ = element.set_attribute("type", "button");
-        } else {
-            let _ = element.remove_attribute("type");
-        }
-    }
-
-    if spec.tag == DomTag::Anchor
-        && old.is_none_or(|o| o.tag != spec.tag || o.disabled != spec.disabled || o.url != spec.url)
-    {
-        if spec.disabled {
-            let _ = element.remove_attribute("href");
-        } else {
-            let _ = element.set_attribute("href", safe_href(spec.url.as_deref()));
-        }
-    }
-
-    if old.is_none_or(|o| o.disabled != spec.disabled || o.tag != spec.tag) {
-        if spec.disabled {
-            if matches!(spec.tag, DomTag::Button | DomTag::Input | DomTag::TextArea) {
-                let _ = element.set_attribute("disabled", "");
-            }
-            let _ = element.set_attribute("aria-disabled", "true");
-        } else {
-            let _ = element.remove_attribute("disabled");
-            let _ = element.remove_attribute("aria-disabled");
-        }
-    }
-
-    if old.is_none_or(|o| o.read_only != spec.read_only) {
-        if spec.read_only {
-            let _ = element.set_attribute("readonly", "");
-            let _ = element.set_attribute("aria-readonly", "true");
-        } else {
-            let _ = element.remove_attribute("readonly");
-            let _ = element.remove_attribute("aria-readonly");
-        }
-    }
-
-    if hoisted.is_some() || role_changed || old.is_none_or(|o| o.expanded != spec.expanded) {
-        sync_disclosure_attrs(element, spec, hoisted, bridge_id);
-    }
-
-    if role_changed
-        || old.is_none_or(|o| {
-            o.toggled != spec.toggled || o.tag != spec.tag || o.input_type != spec.input_type
-        })
-    {
-        let toggled_str = spec.toggled.map(|t| match t {
-            Toggled::True => "true",
-            Toggled::False => "false",
-            Toggled::Mixed => "mixed",
-        });
-        if spec.tag == DomTag::Button && matches!(effective_role, None | Some("button")) {
-            let _ = element.remove_attribute("aria-checked");
-            let _ = element.remove_attribute("aria-selected");
-            set_optional_attr(element, "aria-pressed", toggled_str);
-        } else if matches!(
-            effective_role,
-            Some("option" | "tab" | "treeitem" | "gridcell" | "row")
-        ) {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-checked");
-            let selected = spec.toggled.map(|t| match t {
-                Toggled::True => "true",
-                Toggled::False | Toggled::Mixed => "false",
-            });
-            set_optional_attr(element, "aria-selected", selected);
-        } else if matches!(
-            effective_role,
-            Some("checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio")
-        ) || matches!(spec.input_type, Some("checkbox" | "radio"))
-        {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-selected");
-            set_optional_attr(element, "aria-checked", toggled_str);
-        } else {
-            let _ = element.remove_attribute("aria-pressed");
-            let _ = element.remove_attribute("aria-checked");
-            let _ = element.remove_attribute("aria-selected");
-        }
-    }
-
-    if old.is_none_or(|o| {
-        o.focusable != spec.focusable || o.disabled != spec.disabled || o.tag != spec.tag
-    }) {
-        if spec.focusable && !spec.disabled && !natively_focusable(spec.tag) {
-            let _ = element.set_attribute("tabindex", "0");
-        } else {
-            let _ = element.remove_attribute("tabindex");
-        }
-    }
-
-    if role_changed
-        || old.is_none_or(|o| {
-            o.input_type != spec.input_type
-                || o.numeric_min != spec.numeric_min
-                || o.numeric_max != spec.numeric_max
-                || o.numeric_value != spec.numeric_value
-        })
-    {
-        set_optional_attr(
-            element,
-            "aria-valuemin",
-            supports_range_aria
-                .then(|| spec.numeric_min.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-        set_optional_attr(
-            element,
-            "aria-valuemax",
-            supports_range_aria
-                .then(|| spec.numeric_max.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-        set_optional_attr(
-            element,
-            "aria-valuenow",
-            supports_range_aria
-                .then(|| spec.numeric_value.map(|v| v.to_string()))
-                .flatten()
-                .as_deref(),
-        );
-    }
-
+    // Live DOM state that is not a plain attribute.
     if let Some(input_el) = element.dyn_ref::<HtmlInputElement>() {
-        if old.is_none_or(|o| o.disabled != spec.disabled) {
-            input_el.set_disabled(spec.disabled);
-        }
-        if old.is_none_or(|o| o.read_only != spec.read_only) {
-            input_el.set_read_only(spec.read_only);
-        }
         if old.is_none_or(|o| o.toggled != spec.toggled) {
-            match spec.toggled {
-                Some(Toggled::True) => {
-                    input_el.set_indeterminate(false);
-                    if !input_el.checked() {
-                        input_el.set_checked(true);
-                    }
-                }
-                Some(Toggled::False) => {
-                    input_el.set_indeterminate(false);
-                    if input_el.checked() {
-                        input_el.set_checked(false);
-                    }
-                }
-                Some(Toggled::Mixed) => {
-                    input_el.set_indeterminate(true);
-                    if input_el.checked() {
-                        input_el.set_checked(false);
-                    }
-                }
-                None => {
-                    input_el.set_indeterminate(false);
-                }
-            }
+            sync_checked(input_el, spec.toggled);
         }
-        if spec.input_type == Some("range") || spec.aria_role == Some("spinbutton") {
-            if old.is_none_or(|o| o.numeric_step != spec.numeric_step) {
-                let step_str = spec
-                    .numeric_step
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| String::from("any"));
-                input_el.set_step(&step_str);
-            }
-            if old.is_none_or(|o| o.numeric_min != spec.numeric_min) {
-                set_optional_attr(
-                    element,
-                    "min",
-                    spec.numeric_min.map(|v| v.to_string()).as_deref(),
-                );
-            }
-            if old.is_none_or(|o| o.numeric_max != spec.numeric_max) {
-                set_optional_attr(
-                    element,
-                    "max",
-                    spec.numeric_max.map(|v| v.to_string()).as_deref(),
-                );
-            }
+        if is_stepper(spec) {
             if let Some(val) = spec.numeric_value {
                 let s = val.to_string();
                 if input_el.value() != s {
@@ -2515,43 +2699,27 @@ fn apply_dom_attributes(
         } else if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if let Some(textarea_el) = element.dyn_ref::<HtmlTextAreaElement>() {
-        if old.is_none_or(|o| o.disabled != spec.disabled) {
-            textarea_el.set_disabled(spec.disabled);
-        }
-        if old.is_none_or(|o| o.read_only != spec.read_only) {
-            textarea_el.set_read_only(spec.read_only);
-        }
+    } else if element.has_type::<HtmlTextAreaElement>() {
         if !skip_value_sync {
             sync_text_element_value(element, spec);
         }
-    } else if matches!(
-        spec.tag,
-        DomTag::Span | DomTag::Heading | DomTag::Anchor | DomTag::ListItem
-    ) || (spec.tag == DomTag::Button && effective_role == Some("combobox"))
-        || (spec.tag == DomTag::Div
-            && matches!(
-                effective_role,
-                Some(
-                    "option"
-                        | "listitem"
-                        | "treeitem"
-                        | "cell"
-                        | "gridcell"
-                        | "columnheader"
-                        | "rowheader"
-                        | "tooltip"
-                )
-            )
-            && element.first_element_child().is_none())
-    {
-        let text = spec
-            .value
-            .as_deref()
-            .or(spec.label.as_deref())
-            .unwrap_or("");
-        if element.text_content().as_deref() != Some(text) {
+    } else if let Some(text) = text_content(spec) {
+        // `set_text_content` would detach mirrored child elements, and `set_children`
+        // only re-inserts them when the child list itself changes.
+        if element.first_element_child().is_none()
+            && element.text_content().as_deref() != Some(text)
+        {
             element.set_text_content(Some(text));
+        }
+    } else if old.and_then(text_content).is_some() {
+        // No longer text-bearing (a combobox turned plain button keeps its tag): drop the old
+        // text, which nothing else would overwrite.
+        let mut child = element.first_child();
+        while let Some(node) = child {
+            child = node.next_sibling();
+            if node.node_type() == web_sys::Node::TEXT_NODE {
+                let _ = element.remove_child(&node);
+            }
         }
     }
 }
@@ -2560,7 +2728,6 @@ fn apply_bounds(
     element: &Element,
     old_bounds: Option<Rect>,
     bounds: Option<Rect>,
-    scale: (f64, f64),
     buf: &mut String,
 ) {
     let Some(html) = element.dyn_ref::<HtmlElement>() else {
@@ -2569,17 +2736,21 @@ fn apply_bounds(
     let style = html.style();
     if let Some(bounds) = bounds {
         if old_bounds.is_none() {
-            let _ = style.set_property("position", "absolute");
+            // Bounds are canvas-relative physical pixels. `fixed` resolves against the overlay
+            // (its `contain` and `transform` make it the containing block) instead of a
+            // bounded ancestor such as an `egui::Window` region, which `absolute` would add a
+            // second time.
+            let _ = style.set_property("position", "fixed");
         }
         if old_bounds.is_none_or(|o| o.x0 != bounds.x0 || o.y0 != bounds.y0) {
-            let _ = set_px(&style, buf, "left", bounds.x0 * scale.0);
-            let _ = set_px(&style, buf, "top", bounds.y0 * scale.1);
+            let _ = set_px(&style, buf, "left", bounds.x0);
+            let _ = set_px(&style, buf, "top", bounds.y0);
         }
         let w = bounds.x1 - bounds.x0;
         let h = bounds.y1 - bounds.y0;
         if old_bounds.is_none_or(|o| (o.x1 - o.x0) != w || (o.y1 - o.y0) != h) {
-            let _ = set_px(&style, buf, "width", w.max(0.0) * scale.0);
-            let _ = set_px(&style, buf, "height", h.max(0.0) * scale.1);
+            let _ = set_px(&style, buf, "width", w.max(0.0));
+            let _ = set_px(&style, buf, "height", h.max(0.0));
         }
     } else {
         let _ = style.remove_property("position");
@@ -2588,13 +2759,6 @@ fn apply_bounds(
         let _ = style.remove_property("width");
         let _ = style.remove_property("height");
     }
-}
-
-fn natively_focusable(tag: DomTag) -> bool {
-    matches!(
-        tag,
-        DomTag::Button | DomTag::Input | DomTag::TextArea | DomTag::Anchor
-    )
 }
 
 fn set_optional_attr(element: &Element, name: &str, value: Option<&str>) {
@@ -2613,16 +2777,7 @@ fn add_listener(
     event_type: &'static str,
     handler: impl FnMut(Event) + 'static,
 ) -> Option<AttachedListener> {
-    let closure = Closure::wrap(Box::new(handler) as Box<dyn FnMut(Event)>);
-    target
-        .add_event_listener_with_callback(event_type, closure.as_ref().unchecked_ref())
-        .ok()?;
-    Some(AttachedListener {
-        target: target.clone(),
-        event_type,
-        capture: false,
-        closure,
-    })
+    add_listener_with_options(target, event_type, false, false, handler)
 }
 
 fn add_listener_with_options(
@@ -2671,6 +2826,7 @@ fn push_events(
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
     use super::*;
+    use crate::attrs::accessible_name;
     use egui::accesskit::NodeId;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -2739,11 +2895,161 @@ mod tests {
     #[wasm_bindgen_test]
     fn password_diff_reports_insertions_replacements_and_deletions_in_utf16() {
         // Typed at the end: insert "x" at offset 3, nothing replaced.
-        assert_eq!(password_diff_utf16("***", "***x"), (3, 3, "x".to_owned()));
+        assert_eq!(
+            password_diff_utf16("***", "***x", None),
+            (3, 3, "x".to_owned())
+        );
         // Last character replaced.
-        assert_eq!(password_diff_utf16("**a", "**b"), (2, 3, "b".to_owned()));
+        assert_eq!(
+            password_diff_utf16("**a", "**b", None),
+            (2, 3, "b".to_owned())
+        );
         // Backspace: the trailing mask is removed.
-        assert_eq!(password_diff_utf16("***", "**"), (2, 3, String::new()));
+        assert_eq!(
+            password_diff_utf16("***", "**", None),
+            (2, 3, String::new())
+        );
+    }
+
+    /// For a real edit (insert, replace a selection, Backspace, Delete), the exact edit derived
+    /// from the selection before and the caret after must be that same edit, not merely one
+    /// that rebuilds the value.
+    #[wasm_bindgen_test]
+    fn exact_edit_recovers_the_edit_that_was_made() {
+        let alphabet = ['*', '*', 'a', '\u{2022}', '\u{1F600}', '\u{1F601}'];
+        let mut seed: u64 = 0x5DEE_CE66_D1A4_F87B;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let utf16_len = |s: &[char]| s.iter().map(|c| c.len_utf16()).sum::<usize>();
+        for _ in 0..20_000 {
+            let old: Vec<char> = (0..next(7))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            // A selection on character boundaries, like a browser's.
+            let (mut a, mut b) = (next(old.len() + 1), next(old.len() + 1));
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let (start, end, inserted): (usize, usize, Vec<char>) = match next(4) {
+                // Type or paste over the selection.
+                0 | 1 => (
+                    a,
+                    b,
+                    (0..1 + next(3))
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect(),
+                ),
+                // Backspace: the selection, or the character before a collapsed caret.
+                2 => (if a == b { a.saturating_sub(1) } else { a }, b, Vec::new()),
+                // Delete: the selection, or the character after a collapsed caret.
+                _ => (
+                    a,
+                    if a == b { (b + 1).min(old.len()) } else { b },
+                    Vec::new(),
+                ),
+            };
+            let new: Vec<char> = old[..start]
+                .iter()
+                .chain(&inserted)
+                .chain(&old[end..])
+                .copied()
+                .collect();
+            let caret = utf16_len(&new[..start + inserted.len()]);
+            let before = (utf16_len(&old[..a]), utf16_len(&old[..b]));
+            let (old_s, new_s): (String, String) = (old.iter().collect(), new.iter().collect());
+            let inserted_s: String = inserted.iter().collect();
+            let data = (!inserted.is_empty()).then_some(inserted_s.as_str());
+            let got = exact_edit_utf16(&old_s, &new_s, before, caret, data);
+            // A no-op edit (deleting at an edge) may be reported at either neighbour.
+            if old == new {
+                continue;
+            }
+            assert_eq!(
+                got,
+                Some((
+                    utf16_len(&old[..start]),
+                    utf16_len(&old[..end]),
+                    inserted_s.clone()
+                )),
+                "{old_s:?} -> {new_s:?} sel {before:?} caret {caret}"
+            );
+        }
+        // `data` that disagrees with the values means the snapshot is not for this edit.
+        assert_eq!(exact_edit_utf16("**", "**x", (2, 2), 3, Some("y")), None);
+        // A caret that contradicts the values falls back too.
+        assert_eq!(exact_edit_utf16("ab", "xyz", (2, 2), 0, None), None);
+    }
+
+    /// Applying the reported edit to `old` must give back `new`, for any values and caret.
+    #[wasm_bindgen_test]
+    fn password_diff_edit_always_reproduces_the_new_value() {
+        let alphabet = [
+            '*',
+            '*',
+            '*',
+            'a',
+            'b',
+            '\u{2022}',
+            '\u{1F600}',
+            '\u{1F601}',
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let word = |next: &mut dyn FnMut(usize) -> usize| -> String {
+                let len = next(7);
+                (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+            };
+            let old = word(&mut next);
+            let new = word(&mut next);
+            let new_len = new.encode_utf16().count();
+            let caret = match next(3) {
+                0 => None,
+                _ => Some(next(new_len + 2)),
+            };
+            let (start, end, inserted) = password_diff_utf16(&old, &new, caret);
+            let old_u16: Vec<u16> = old.encode_utf16().collect();
+            assert!(
+                start <= end && end <= old_u16.len(),
+                "{old:?} -> {new:?} @ {caret:?}"
+            );
+            let mut rebuilt = old_u16[..start].to_vec();
+            rebuilt.extend(inserted.encode_utf16());
+            rebuilt.extend_from_slice(&old_u16[end..]);
+            assert_eq!(
+                String::from_utf16(&rebuilt).ok().as_deref(),
+                Some(new.as_str()),
+                "{old:?} -> {new:?} @ {caret:?} gave ({start}, {end}, {inserted:?})"
+            );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn password_diff_uses_the_caret_to_place_edits_inside_mask_runs() {
+        // `*` typed after the first character: without the caret this reads as an append.
+        assert_eq!(
+            password_diff_utf16("***", "****", Some(2)),
+            (1, 1, "*".to_owned())
+        );
+        // Backspace in the middle removes the character before the caret.
+        assert_eq!(
+            password_diff_utf16("****", "***", Some(1)),
+            (1, 2, String::new())
+        );
+        // A caret that contradicts the values falls back to the plain diff.
+        assert_eq!(
+            password_diff_utf16("***", "***x", Some(0)),
+            (3, 3, "x".to_owned())
+        );
     }
 
     #[wasm_bindgen_test]

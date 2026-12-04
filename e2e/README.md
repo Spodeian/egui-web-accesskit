@@ -54,10 +54,13 @@ npx playwright test --project=chrome --headed
 - Password masking safety (no plaintext in the DOM) and `ReplaceSelectedText` / `SetValue` edits.
 - `ScrollArea` `PageDown` / `PageUp` scroll actions and `ScrollIntoView` on DOM focus, idle outer-page scroll/offset realignment, and `devicePixelRatio` zoom alignment against real `<canvas>` pointer clicks.
 - Shadow DOM hosting via `WebAccessKitPlugin::from_canvas` (`/?shadow=1`), including `shadowRoot.activeElement` focus retention.
+- Where focus goes when the focused control is removed or disabled (`/?dismiss=1`, with `&modal=1` inside a modal dialog and `&recover=1` with the `egui-focus-recovery` plugin), and that the root region is not a Tab stop.
 - Deferred AccessKit activation via `WebAccessKitPlugin::new_lazy` (`/?lazy=1`), including focus restoration when the activation button is focused and removed.
 - Real pointer clicks through the transparent overlay (`Increment counter`, `Enable notifications`), and keyboard `Space` on checkboxes and comboboxes.
 - Dialog focus: keyboard Enter/Space opens it with focus inside, Tab/Shift+Tab wrap across all three dialog controls, Escape restores focus to the opener, Cancel/Confirm results reach the app, and a pointer-opened dialog leaves DOM focus on the canvas.
 - Mirror geometry after a viewport resize (overlay matches the canvas rectangle).
+- Incremental DOM updates match a fresh build (`/?fuzz=1`): one page steps through random UI changes and its mirror must equal a page loaded straight at each checkpoint. Set `FUZZ_CHECKPOINTS=15,30,...,450` for a longer run. The keyboard-interaction fuzz test takes `FUZZ_ACTIONS` (length) and `FUZZ_SEED` (an independent key sequence). The host-layout fuzz test also takes `FUZZ_SEED` for a different sequence of padding, border, margin, transform and viewport changes.
+- Controls inside an `egui::Window` (`/?window=1`) are mirrored at their real position: a real mouse click at the mirrored button's centre reaches egui.
 - `WebAccessKitPlugin::teardown` (`/?teardown=1`): the mirror is removed and not re-mounted, with no errors.
 - Every test fails on any `pageerror` or `console.error`, so wasm panics and logged errors can't pass silently.
 
