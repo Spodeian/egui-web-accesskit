@@ -213,11 +213,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    # One publisher at a time, so pushes to different branches queue instead of racing. Each run
-    # only ever writes its own directory on gh-pages, so branches cannot overwrite each other.
-    concurrency:
-      group: gh-pages-publish
-      cancel-in-progress: false
     env:
       BRANCH: ${{ github.ref_name }}
     steps:
@@ -248,56 +243,49 @@ jobs:
           repo_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null; then
-            git clone --depth 1 --branch gh-pages "$repo_url" "$RUNNER_TEMP/pages"
-          else
-            git init -b gh-pages "$RUNNER_TEMP/pages"
-            git -C "$RUNNER_TEMP/pages" remote add origin "$repo_url"
-          fi
-          cd "$RUNNER_TEMP/pages"
-          touch .nojekyll
-          rm -rf "$BRANCH" && mkdir -p "$BRANCH"
-          cp -r "$GITHUB_WORKSPACE/examples/demo/dist/." "$BRANCH/"
-          {
-            echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-            echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            echo '<title>egui-web-accesskit demos</title></head><body><main>'
-            echo '<h1>egui-web-accesskit demos</h1>'
-            echo '<p>Each link is the wasm demo built from that branch, on its own page.</p><ul>'
-            for d in */; do d="${d%/}"; echo "<li><a href=\"./$d/\">$d</a></li>"; done
-            echo '</ul></main></body></html>'
-          } > index.html
-          git add -A
-          git diff --cached --quiet && { echo "nothing to publish"; exit 0; }
-          git commit -m "Publish $BRANCH demo ($GITHUB_SHA)"
-          git push origin gh-pages
+          # Each branch only writes its own directory, so a rejected push is simply redone on top
+          # of the newer gh-pages. Nothing is cancelled or dropped.
+          for attempt in 1 2 3 4 5 6; do
+            rm -rf "$RUNNER_TEMP/pages"
+            if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null; then
+              git clone --depth 1 --branch gh-pages "$repo_url" "$RUNNER_TEMP/pages"
+            else
+              git init -b gh-pages "$RUNNER_TEMP/pages"
+              git -C "$RUNNER_TEMP/pages" remote add origin "$repo_url"
+            fi
+            cd "$RUNNER_TEMP/pages"
+            touch .nojekyll
+            rm -rf "$BRANCH" && mkdir -p "$BRANCH"
+            cp -r "$GITHUB_WORKSPACE/examples/demo/dist/." "$BRANCH/"
+            echo "$GITHUB_SHA" > "$BRANCH/version.txt"
+            {
+              echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+              echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
+              echo '<title>egui-web-accesskit demos</title></head><body><main>'
+              echo '<h1>egui-web-accesskit demos</h1>'
+              echo '<p>Each link is the wasm demo built from that branch, on its own page.</p><ul>'
+              for d in */; do d="${d%/}"; echo "<li><a href=\"./$d/\">$d</a></li>"; done
+              echo '</ul></main></body></html>'
+            } > index.html
+            git add -A
+            git commit -qm "Publish $BRANCH demo ($GITHUB_SHA)"
+            git push origin gh-pages && exit 0
+            cd "$GITHUB_WORKSPACE"; sleep $((attempt * 5))
+          done
+          echo "could not publish after retries"; exit 1
 
   pages:
-    name: Serve gh-pages (every branch's own page)
+    name: Ask main to serve gh-pages
     needs: deploy
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    # Always deploys the latest gh-pages, so a superseded pending run loses nothing.
-    concurrency:
-      group: pages
-      cancel-in-progress: false
+      actions: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: gh-pages
-      - run: rm -rf .git
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: .
-      - id: deployment
-        uses: actions/deploy-pages@v5
+      - run: gh workflow run pages.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   smoke:
     name: Post-deploy smoke test (this branch's live page)
@@ -320,9 +308,9 @@ jobs:
         env:
           PW_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/${{ github.ref_name }}/
         run: |
-          # Pages can lag a push by a short while: wait for the page before running the test.
-          for i in $(seq 1 30); do
-            curl -fsS "$PW_BASE_URL" | grep -q 'the_canvas_id' && break
+          # Wait until the live page serves this commit (version.txt), not an older deployment.
+          for i in $(seq 1 60); do
+            [ "$(curl -fsS "${PW_BASE_URL}version.txt" || true)" = "$GITHUB_SHA" ] && break
             sleep 10
           done
           npx playwright test --project=chrome
