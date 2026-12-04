@@ -85,12 +85,13 @@ impl WebAccessKitConfig {
     }
 }
 
-/// Where keyboard focus goes when `egui` removes the mirrored control that has it, for example
-/// a button that hides itself when activated from the keyboard.
+/// Where keyboard focus goes when `egui` removes or disables the mirrored control that has it,
+/// for example a button that hides or disables itself when activated from the keyboard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LostFocus {
-    /// Follow `egui`, which reports its root as focused once the focused widget is gone: focus
-    /// the app's root region. The next Tab moves to the app's first control, as in native `egui`.
+    /// Follow `egui`, which reports its root as focused once the focused widget is gone or
+    /// disabled: focus the app's root region. The next Tab moves to the app's first control, as
+    /// in native `egui`.
     #[default]
     Root,
     /// Focus the next mirrored control after the removed one (else the one before it, else the
@@ -157,7 +158,7 @@ impl WebAccessKitPlugin {
         }
     }
 
-    /// Sets where keyboard focus goes when `egui` removes the control that has it.
+    /// Sets where keyboard focus goes when `egui` removes or disables the control that has it.
     /// Defaults to [`LostFocus::Root`], which matches native `egui`.
     #[must_use]
     pub fn with_lost_focus(mut self, lost_focus: LostFocus) -> Self {

@@ -514,7 +514,7 @@ fn main() {
     });
 }
 
-/// `?dismiss=1`: a control that removes itself when activated, between two that stay, for the
+/// `?dismiss=1`: controls that remove or disable themselves when activated, among others, for the
 /// end-to-end tests of where focus goes then (`?lost=next` / `?lost=body` pick the policy, and
 /// `&modal=1` puts the controls in a modal dialog).
 #[cfg(target_arch = "wasm32")]
@@ -522,6 +522,7 @@ fn main() {
 struct DismissApp {
     in_modal: bool,
     dismissed: bool,
+    disabled: bool,
     presses: u32,
     note: String,
 }
@@ -562,6 +563,15 @@ impl DismissApp {
             self.dismissed = true;
         }
         if ui.button("After").clicked() {
+            self.presses += 1;
+        }
+        if ui
+            .add_enabled(!self.disabled, egui::Button::new("Disable me"))
+            .clicked()
+        {
+            self.disabled = true;
+        }
+        if ui.button("Last").clicked() {
             self.presses += 1;
         }
         ui.label(format!("Pressed {} times", self.presses));
