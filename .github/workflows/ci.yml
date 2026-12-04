@@ -207,24 +207,21 @@ jobs:
           retention-days: 14
 
   deploy:
-    name: Publish demo to GitHub Pages (per branch)
+    name: Publish this branch's own demo page (gh-pages)
     needs: [check, licenses, e2e]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      contents: write
+    # One publisher at a time, so pushes to different branches queue instead of racing. Each run
+    # only ever writes its own directory on gh-pages, so branches cannot overwrite each other.
     concurrency:
-      group: pages
+      group: gh-pages-publish
       cancel-in-progress: false
+    env:
+      BRANCH: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -241,59 +238,42 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build each branch under its own path
+      - name: Build this branch's demo under its own path
         run: |
           set -euo pipefail
-          rm -rf site && mkdir -p site
-          for branch in main egui-0.36 egui-0.35; do
-            git worktree add --detach "src-$branch" "origin/$branch"
-            (cd "src-$branch" && examples/demo/build-dist.sh "/egui-web-accesskit/$branch/")
-            mkdir -p "site/$branch"
-            cp -r "src-$branch/examples/demo/dist/." "site/$branch/"
-          done
-          cat > site/index.html <<'HTML'
-          <!doctype html>
-          <html lang="en">
-            <head>
-              <meta charset="utf-8">
-              <meta name="viewport" content="width=device-width, initial-scale=1">
-              <title>egui-web-accesskit demos</title>
-            </head>
-            <body>
-              <main>
-                <h1>egui-web-accesskit demos</h1>
-                <p>Each link is the wasm demo built from that branch.</p>
-                <ul>
-                  <li><a href="./main/">main (egui 0.37)</a></li>
-                  <li><a href="./egui-0.36/">egui-0.36 branch</a></li>
-                  <li><a href="./egui-0.35/">egui-0.35 branch</a></li>
-                </ul>
-              </main>
-            </body>
-          </html>
-          HTML
-      - uses: actions/configure-pages@v6
-        id: setup-pages
-        continue-on-error: true
-      - name: Upload site artifact (Pages)
-        if: steps.setup-pages.outcome == 'success'
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
-      - name: Upload site artifact (fallback when Pages is not configured)
-        if: steps.setup-pages.outcome != 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: demo-site
-          path: site
-          retention-days: 14
-      - name: Deploy to GitHub Pages
-        if: steps.setup-pages.outcome == 'success'
-        id: deployment
-        uses: actions/deploy-pages@v5
+          examples/demo/build-dist.sh "/${{ github.event.repository.name }}/$BRANCH/"
+      - name: Publish to gh-pages/$BRANCH only
+        run: |
+          set -euo pipefail
+          repo_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null; then
+            git clone --depth 1 --branch gh-pages "$repo_url" "$RUNNER_TEMP/pages"
+          else
+            git init -b gh-pages "$RUNNER_TEMP/pages"
+            git -C "$RUNNER_TEMP/pages" remote add origin "$repo_url"
+          fi
+          cd "$RUNNER_TEMP/pages"
+          touch .nojekyll
+          rm -rf "$BRANCH" && mkdir -p "$BRANCH"
+          cp -r "$GITHUB_WORKSPACE/examples/demo/dist/." "$BRANCH/"
+          {
+            echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            echo '<title>egui-web-accesskit demos</title></head><body><main>'
+            echo '<h1>egui-web-accesskit demos</h1>'
+            echo '<p>Each link is the wasm demo built from that branch, on its own page.</p><ul>'
+            for d in */; do d="${d%/}"; echo "<li><a href=\"./$d/\">$d</a></li>"; done
+            echo '</ul></main></body></html>'
+          } > index.html
+          git add -A
+          git diff --cached --quiet && { echo "nothing to publish"; exit 0; }
+          git commit -m "Publish $BRANCH demo ($GITHUB_SHA)"
+          git push origin gh-pages
 
   smoke:
-    name: Post-deploy smoke test (live URLs)
+    name: Post-deploy smoke test (this branch's live page)
     needs: deploy
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -308,12 +288,14 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chrome
-      - name: Smoke test each deployed branch
+      - name: Smoke test this branch's deployed page
         working-directory: e2e
         env:
-          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          PW_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/${{ github.ref_name }}/
         run: |
-          for branch in main egui-0.36 egui-0.35; do
-            echo "== $branch"
-            PW_BASE_URL="$SITE_URL/$branch/" npx playwright test --project=chrome
+          # Pages can lag a push by a short while: wait for the page before running the test.
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null "$PW_BASE_URL" && break
+            sleep 10
           done
+          npx playwright test --project=chrome

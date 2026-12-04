@@ -15,7 +15,7 @@ The crate versions mirror `egui`'s minor version:
 - Demo: a section heading whose level toggles between 2 and 3, with an end-to-end test that focus stays on the control that changes it.
 - Unit tests for the wasm32-only helpers in `src/dom.rs` (`wasm-bindgen-test`), run by CI.
 - Demo build script (`examples/demo/build-dist.sh`) with a release profile, the wasm32 baseline target features, explicit `wasm-opt -Oz` and HTML minification.
-- CI: per-branch GitHub Pages publishing, a post-deploy smoke test, formatting, licence (`cargo-deny`) and Prettier gates. Firefox runs headed under Xvfb as a non-required job.
+- CI: each branch builds and publishes only its own demo page (to its own directory on `gh-pages`, serialised so pushes to different branches cannot race), then smoke-tests that page. Also formatting, licence (`cargo-deny`) and Prettier gates. Firefox runs headed under Xvfb as a non-required job.
 
 ### Changed
 - The root region is no longer a Tab stop while no egui widget has focus. AccessKit counts the focused node as focusable, and egui reports its root as focused then, so the root got `tabindex="0"`: a nameless first Tab stop that came and went as focus moved.
