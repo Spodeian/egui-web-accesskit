@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 use eframe::egui;
 #[cfg(target_arch = "wasm32")]
-use egui_web_accesskit::{LostFocus, WebAccessKitPlugin};
+use egui_web_accesskit::{LostFocus, WebAccessKitConfig, WebAccessKitPlugin};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,6 +456,9 @@ fn main() {
         } else {
             LostFocus::Root
         };
+        let config = WebAccessKitConfig::new("the_canvas_id")
+            .with_lazy(lazy_mode)
+            .with_lost_focus(lost_focus);
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -474,13 +477,10 @@ fn main() {
             shadow
                 .append_child(&canvas)
                 .expect("append canvas to shadow root");
-            WebAccessKitPlugin::from_canvas(canvas.clone())
-        } else if lazy_mode {
-            WebAccessKitPlugin::new_lazy("the_canvas_id")
+            WebAccessKitPlugin::from_canvas_with_config(canvas.clone(), config)
         } else {
-            WebAccessKitPlugin::new("the_canvas_id")
-        }
-        .with_lost_focus(lost_focus);
+            WebAccessKitPlugin::with_config(config)
+        };
 
         let web_options = eframe::WebOptions::default();
         eframe::WebRunner::new()
