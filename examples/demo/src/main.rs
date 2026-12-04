@@ -482,6 +482,10 @@ fn main() {
                     if mirror_on {
                         cc.egui_ctx.add_plugin(plugin);
                     }
+                    if search.contains("recover=1") {
+                        cc.egui_ctx
+                            .add_plugin(egui_focus_recovery::FocusRecoveryPlugin::default());
+                    }
                     if dismiss {
                         return Ok(Box::new(DismissApp {
                             in_modal: search.contains("modal=1"),
@@ -506,7 +510,8 @@ fn main() {
 }
 
 /// `?dismiss=1`: controls that remove or disable themselves when activated, among others, for the
-/// end-to-end tests of where focus goes then (`&modal=1` puts the controls in a modal dialog).
+/// end-to-end tests of where focus goes then (`&modal=1` puts the controls in a modal dialog, and
+/// `&recover=1` adds `egui-focus-recovery`, which moves focus to the next control).
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct DismissApp {
