@@ -90,8 +90,8 @@ impl WebAccessKitConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LostFocus {
     /// Follow `egui`, which reports its root as focused once the focused widget is gone or
-    /// disabled: focus the app's root region. The next Tab moves to the app's first control, as
-    /// in native `egui`.
+    /// disabled: focus the app's root region. Tab and Shift+Tab from it reach the app's first and
+    /// last control, as in native `egui`.
     #[default]
     Root,
     /// Focus the next mirrored control after the removed one (else the one before it, else the
