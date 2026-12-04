@@ -7,7 +7,7 @@ The crate versions mirror `egui`'s minor version:
 - `0.36.x` (`egui-0.36` branch) targets `egui` / `eframe` `0.36`
 - `0.35.x` (`egui-0.35` branch) targets `egui` / `eframe` `0.35`
 
-## Unreleased
+## 0.37.5 / 0.36.5 / 0.35.5
 
 ### Added
 - `WebAccessKitPlugin::from_canvas_with_config`: `from_canvas` with a `WebAccessKitConfig`, so a canvas element (for example inside a Shadow DOM) can be set up lazily.
