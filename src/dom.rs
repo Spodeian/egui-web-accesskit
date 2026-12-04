@@ -1090,6 +1090,7 @@ impl WebDomBridge {
                 && let Some(current) = event.target().and_then(|t| t.dyn_into::<Element>().ok())
                 && let Some(next) =
                     tab_trap_target(&container, &current, kb.shift_key(), &placeholder_marked)
+                        .or_else(|| placeholder_shift_tab_target(&current, kb.shift_key()))
             {
                 event.prevent_default();
                 event.stop_propagation();
@@ -2231,6 +2232,16 @@ fn tab_trap_target(
     } else {
         (index.is_none_or(|i| i + 1 == focusables.len())).then(|| first.clone())
     }
+}
+
+/// Shift+Tab from a focus placeholder (the root region holding focus that egui gave up) goes to
+/// its last control, as egui gives Shift+Tab with nothing focused to its last widget. Tab already
+/// reaches the first control natively, since the placeholder contains them all.
+fn placeholder_shift_tab_target(current: &Element, backwards: bool) -> Option<Element> {
+    if !backwards || !current.has_attribute("data-ak-placeholder") {
+        return None;
+    }
+    keyboard_focusables(current).pop()
 }
 
 /// Selector for keyboard-focusable mirrored controls, used for dialog focus entry and trapping.
