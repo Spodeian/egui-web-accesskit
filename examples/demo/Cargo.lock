@@ -786,6 +786,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-focus-recovery"
+version = "0.35.0"
+source = "git+https://github.com/Spodeian/egui-focus-recovery?branch=egui-0.35#3319dfc4c7bdac92606292a1e09edb076211a924"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "egui-web-accesskit"
 version = "0.35.4"
 dependencies = [
@@ -802,6 +810,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "egui-focus-recovery",
  "egui-web-accesskit",
  "wasm-bindgen",
  "wasm-bindgen-futures",
