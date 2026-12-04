@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 use eframe::egui;
 #[cfg(target_arch = "wasm32")]
-use egui_web_accesskit::{LostFocus, WebAccessKitConfig, WebAccessKitPlugin};
+use egui_web_accesskit::{WebAccessKitConfig, WebAccessKitPlugin};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,16 +449,7 @@ fn main() {
         let show_window = search.contains("window=1");
         let fuzz = search.contains("fuzz=1");
         let dismiss = search.contains("dismiss=1");
-        let lost_focus = if search.contains("lost=next") {
-            LostFocus::NextControl
-        } else if search.contains("lost=body") {
-            LostFocus::Body
-        } else {
-            LostFocus::Root
-        };
-        let config = WebAccessKitConfig::new("the_canvas_id")
-            .with_lazy(lazy_mode)
-            .with_lost_focus(lost_focus);
+        let config = WebAccessKitConfig::new("the_canvas_id").with_lazy(lazy_mode);
 
         let plugin = if shadow_mode {
             canvas.remove();
@@ -515,8 +506,7 @@ fn main() {
 }
 
 /// `?dismiss=1`: controls that remove or disable themselves when activated, among others, for the
-/// end-to-end tests of where focus goes then (`?lost=next` / `?lost=body` pick the policy, and
-/// `&modal=1` puts the controls in a modal dialog).
+/// end-to-end tests of where focus goes then (`&modal=1` puts the controls in a modal dialog).
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct DismissApp {
