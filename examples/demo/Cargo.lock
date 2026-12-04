@@ -750,7 +750,8 @@ dependencies = [
 [[package]]
 name = "egui-focus-recovery"
 version = "0.37.0"
-source = "git+https://github.com/Spodeian/egui-focus-recovery?branch=main#27601d368e768b22e46e79f0bac28d51154d55fc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc8f23ca63dd66bbc2052295e9f59c0520094400eb3441d5bd7b44d44a08b140"
 dependencies = [
  "egui",
 ]
