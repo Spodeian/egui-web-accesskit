@@ -8,9 +8,9 @@ This repository mirrors `egui`'s minor version so there are no feature flags to 
 
 | `egui` / `eframe` | `egui-web-accesskit` | Branch / Tag |
 | --- | --- | --- |
-| `0.37` | `0.37` | `main` / `v0.37.4` |
-| `0.36` | `0.36` | `egui-0.36` / `v0.36.4` |
-| `0.35` | `0.35` | `egui-0.35` / `v0.35.4` |
+| `0.37` | `0.37` | `main` / `v0.37.5` |
+| `0.36` | `0.36` | `egui-0.36` / `v0.36.5` |
+| `0.35` | `0.35` | `egui-0.35` / `v0.35.5` |
 
 ## Quick Start
 
@@ -80,7 +80,7 @@ ui.ctx().accesskit_node_builder(docs.id, |node| {
 - **Canvas sizing, outer scroll, and zoom:** Mirrored children use `position: fixed` in egui's physical pixels (resolved against the overlay, so nested bounded containers such as `egui::Window` add no extra offset) inside an `overflow: hidden; contain: strict` overlay synced to the canvas content box and scaled to CSS pixels by a single `transform: scale(...)` (via `getBoundingClientRect()`, `clientLeft`/`clientTop`/`clientWidth`/`clientHeight` plus computed padding, `1 / devicePixelRatio` to match eframe's pointer mapping, `window` scroll/resize, `ResizeObserver` on the canvas content and border boxes, and an `IntersectionObserver` that notices the canvas moving without resizing), so outer page scrolling is O(1) (container `left`/`top` only), host CSS layout shifts stay aligned while `egui` is idle, and `ctx.set_zoom_factor(...)` scales accurately.
 - **Shadow DOM:** `WebAccessKitPlugin::from_canvas(canvas)` attaches the overlay inside the canvas's parent `ShadowRoot` and resolves focus against `shadowRoot.activeElement`.
 - **Password fields:** Plaintext is never written into `DomNodeSpec` or DOM attributes. The mirrored `<input type="password">` holds one ASCII `*` per character (Chromium exposes one mask glyph per character to assistive tech, so multi-byte bullets would be read as several glyphs each). User edits are translated via diffed UTF-16 `SetTextSelection` + `ReplaceSelectedText` (or fallback paste on `0.35`/`0.36`, and `SetValue` / select-all paste when replacing all text) without leaking plaintext.
-- **Removed or disabled focused controls:** When egui removes or disables the control that has keyboard focus, the bridge focuses the app's root region, as native egui does. To move focus to the next control instead, on every platform, add the [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery) plugin: the bridge follows egui's focus.
+- **Removed or disabled focused controls:** When egui removes or disables the control that has keyboard focus, the bridge focuses the app's root region, as native egui does. To move focus to the next control instead, on every platform, add the [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery) plugin (`egui-focus-recovery = "0.37"`, then `cc.egui_ctx.add_plugin(egui_focus_recovery::FocusRecoveryPlugin::default())`): the bridge follows egui's focus, and the end-to-end tests run both plugins together.
 - **Dialogs and keyboard focus:** Opening a modal marks the background `inert`, which would otherwise drop DOM focus to `document.body` when it was on the trigger button. For DOM-driven opens the bridge moves focus to the dialog's first control, traps `Tab` / `Shift+Tab` inside it, and returns focus to the opener when it closes.
 - **Text field names and autocomplete:** `aria-label` is only rewritten when the accessible name changes, so typing and Backspace do not re-announce the field. `aria-autocomplete` is mirrored only when the application explicitly sets `Node::set_auto_complete`.
 - **IME & focus coordination:** Clicking or typing directly on `<canvas>` leaves focus on `<canvas>` / `eframe::TextAgent`; when editing inside a mirrored DOM `<input>` / `<textarea>`, `InputEvent.isComposing` pauses `egui` value sync until `compositionend` commits.
