@@ -1144,15 +1144,19 @@ test.describe("egui-web-accesskit E2E", () => {
 
   // egui reports its root as focused once the focused widget is gone, so focus goes to the root
   // region. From there, Tab and Shift+Tab reach the first and last control, as egui gives them
-  // with nothing focused.
-  for (const [control, modal, afterLoss, afterTab, afterShiftTab] of [
-    ["Dismiss", false, "root", "Before", "note"],
+  // with nothing focused. With `egui-focus-recovery` (`recover`), egui itself moves focus to the
+  // next control, and the bridge follows it there.
+  for (const [control, recover, modal, afterLoss, afterTab, afterShiftTab] of [
+    ["Dismiss", false, false, "root", "Before", "note"],
     // Inside a modal dialog, the dialog stands in for the root, and focus never leaves it.
-    ["Dismiss", true, "dialog", "Before", "note"],
+    ["Dismiss", false, true, "dialog", "Before", "note"],
     // egui drops focus from a disabled widget as from a removed one.
-    ["Disable me", false, "root", "Before", "note"],
+    ["Disable me", false, false, "root", "Before", "note"],
+    ["Dismiss", true, false, "After", "Disable me", "Before"],
+    ["Dismiss", true, true, "After", "Disable me", "Before"],
+    ["Disable me", true, false, "Last", "note", "After"],
   ]) {
-    test(`focus follows egui to the root when the focused control is ${control === "Dismiss" ? "removed" : "disabled"}${modal ? " in a dialog" : ""}`, async ({
+    test(`focus follows egui to ${recover ? "the next control (egui-focus-recovery)" : "the root"} when the focused control is ${control === "Dismiss" ? "removed" : "disabled"}${modal ? " in a dialog" : ""}`, async ({
       page,
     }) => {
       const errors = [];
@@ -1174,7 +1178,7 @@ test.describe("egui-web-accesskit E2E", () => {
         ["Tab", afterTab],
         ["Shift+Tab", afterShiftTab],
       ]) {
-        await page.goto(`/?dismiss=1${modal ? "&modal=1" : ""}`);
+        await page.goto(`/?dismiss=1${recover ? "&recover=1" : ""}${modal ? "&modal=1" : ""}`);
         await expect(target).toBeAttached({ timeout: 15000 });
         // egui reports its root as focused while no widget is; that must not make it a Tab stop.
         await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
