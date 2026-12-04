@@ -1198,11 +1198,15 @@ impl WebDomBridge {
             focus_change,
         } = self.tree.apply_update_diff(update);
 
-        // Where a removed focused control sat among the controls that stay, measured before this
-        // update changes the DOM. A position, not the next element: egui's automatic ids shift,
-        // recreating the controls after it.
+        // The focused control is removed or disabled: egui drops its focus either way.
+        let losing_focus = |id: NodeId| {
+            removals.contains(&id) || upserts.iter().any(|(_, s)| s.id == id && s.disabled)
+        };
+        // Where that control sat among the controls that stay, measured before this update
+        // changes the DOM. A position, not the next element: egui's automatic ids shift,
+        // recreating the controls after a removed one.
         let lost_index = match prev_focused_id {
-            Some(id) if self.lost_focus == LostFocus::NextControl && removals.contains(&id) => {
+            Some(id) if self.lost_focus == LostFocus::NextControl && losing_focus(id) => {
                 self.elements.get(&id).map(|el| {
                     let removed: HashSet<NodeId> = removals.iter().copied().collect();
                     keyboard_focusables(&self.container)
@@ -1267,10 +1271,20 @@ impl WebDomBridge {
         self.run_focus(|machine, env| {
             machine.after_update(env, had_modal, has_modal, prev_focused_id, dom_action)
         });
-        // The focused control was removed and nothing else took focus, so it fell to the body.
-        if prev_focused_id.is_some_and(|id| !self.elements.contains_key(&id))
-            && (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body
-        {
+        // The focused control was removed or disabled and nothing else took focus. A removed
+        // control drops focus to the body at once; a disabled one only at the browser's next
+        // focus fixup, so it may still hold focus here.
+        let lost_control =
+            prev_focused_id.filter(|&id| match (self.elements.get(&id), self.tree.spec(id)) {
+                (Some(el), Some(spec)) if spec.disabled => {
+                    let active = active_element_for(self.container.as_ref(), &self.document);
+                    active.as_ref() == Some(el)
+                        || (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body
+                }
+                (None, _) => (DomFocusEnv { bridge: self }).focus_at() == FocusAt::Body,
+                _ => false,
+            });
+        if lost_control.is_some() {
             self.refocus_lost_control(lost_index);
         }
         if self.focus_machine.idle() {
@@ -1335,7 +1349,8 @@ impl WebDomBridge {
         }
     }
 
-    /// Moves focus that fell to the body when its control was removed, per [`LostFocus`]: inside
+    /// Moves focus that fell to the body when its control was removed or disabled, per
+    /// [`LostFocus`]: inside
     /// an open dialog, the dialog stands in for the root.
     /// `lost_index` is how many controls that stay preceded the removed one, so the control
     /// now at that index followed it.
