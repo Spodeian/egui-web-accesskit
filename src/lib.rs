@@ -66,6 +66,9 @@ pub struct WebAccessKitConfig {
     /// user interacts with the activation control or [`WebAccessKitPlugin::activate`]
     /// is called. Defaults to `false` (eager mirroring).
     pub lazy: bool,
+    /// Where keyboard focus goes when `egui` removes or disables the control that has it.
+    /// Defaults to [`LostFocus::Root`], which matches native `egui`.
+    pub lost_focus: LostFocus,
 }
 
 impl WebAccessKitConfig {
@@ -73,7 +76,7 @@ impl WebAccessKitConfig {
     pub fn new(canvas_id: impl Into<String>) -> Self {
         Self {
             canvas_id: canvas_id.into(),
-            lazy: false,
+            ..Self::default()
         }
     }
 
@@ -81,6 +84,13 @@ impl WebAccessKitConfig {
     /// or an explicit [`WebAccessKitPlugin::activate`] call.
     pub fn with_lazy(mut self, lazy: bool) -> Self {
         self.lazy = lazy;
+        self
+    }
+
+    /// Sets where keyboard focus goes when `egui` removes or disables the control that has it.
+    #[must_use]
+    pub fn with_lost_focus(mut self, lost_focus: LostFocus) -> Self {
+        self.lost_focus = lost_focus;
         self
     }
 }
@@ -127,8 +137,6 @@ pub struct WebAccessKitPlugin {
     bridge_id: u64,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     config: WebAccessKitConfig,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    lost_focus: LostFocus,
     #[cfg(target_arch = "wasm32")]
     queue: dom::ActionQueue,
 }
@@ -152,24 +160,26 @@ impl WebAccessKitPlugin {
         Self {
             bridge_id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::Relaxed),
             config,
-            lost_focus: LostFocus::default(),
             #[cfg(target_arch = "wasm32")]
             queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Sets where keyboard focus goes when `egui` removes or disables the control that has it.
-    /// Defaults to [`LostFocus::Root`], which matches native `egui`.
-    #[must_use]
-    pub fn with_lost_focus(mut self, lost_focus: LostFocus) -> Self {
-        self.lost_focus = lost_focus;
-        self
-    }
-
     /// Creates a plugin bound directly to a `<canvas>` element (works inside a Shadow DOM).
     #[cfg(target_arch = "wasm32")]
     pub fn from_canvas(canvas: web_sys::HtmlCanvasElement) -> Self {
-        let plugin = Self::new(canvas.id());
+        let config = WebAccessKitConfig::new(canvas.id());
+        Self::from_canvas_with_config(canvas, config)
+    }
+
+    /// Creates a plugin bound directly to a `<canvas>` element, with an explicit
+    /// [`WebAccessKitConfig`]. The element is used instead of `config.canvas_id`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_canvas_with_config(
+        canvas: web_sys::HtmlCanvasElement,
+        config: WebAccessKitConfig,
+    ) -> Self {
+        let plugin = Self::with_config(config);
         dom::stash_pending_canvas(plugin.bridge_id, canvas);
         plugin
     }
@@ -241,7 +251,7 @@ impl egui::Plugin for WebAccessKitPlugin {
             self.bridge_id,
             &self.config.canvas_id,
             self.config.lazy,
-            self.lost_focus,
+            self.config.lost_focus,
             Arc::clone(&self.queue),
             wakeup,
             activate,
