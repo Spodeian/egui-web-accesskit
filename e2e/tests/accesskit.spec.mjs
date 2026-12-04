@@ -1150,15 +1150,19 @@ test.describe("egui-web-accesskit E2E", () => {
     expect(errors).toEqual([]);
   });
 
-  for (const [lost, modal, afterRemoval, afterTab] of [
-    ["root", false, "root", "Before"],
-    ["next", false, "After", "note"],
-    ["body", false, "body", "After"],
+  for (const [control, lost, modal, afterLoss, afterTab] of [
+    ["Dismiss", "root", false, "root", "Before"],
+    ["Dismiss", "next", false, "After", "Disable me"],
+    ["Dismiss", "body", false, "body", "After"],
     // Inside a modal dialog, the dialog stands in for the root, and focus never leaves it.
-    ["root", true, "dialog", "Before"],
-    ["next", true, "After", "note"],
+    ["Dismiss", "root", true, "dialog", "Before"],
+    ["Dismiss", "next", true, "After", "Disable me"],
+    // egui drops focus from a disabled widget as from a removed one.
+    ["Disable me", "root", false, "root", "Before"],
+    ["Disable me", "next", false, "Last", "note"],
+    ["Disable me", "body", false, "body", "Last"],
   ]) {
-    test(`removing the focused control moves focus per LostFocus (${lost}${modal ? ", in a dialog" : ""})`, async ({
+    test(`focus follows LostFocus (${lost}) when the focused control is ${control === "Dismiss" ? "removed" : "disabled"}${modal ? " in a dialog" : ""}`, async ({
       page,
     }) => {
       const errors = [];
@@ -1166,8 +1170,8 @@ test.describe("egui-web-accesskit E2E", () => {
 
       await page.goto(`/?dismiss=1&lost=${lost}${modal ? "&modal=1" : ""}`);
       const overlay = page.locator('[data-egui-accesskit="true"]');
-      const dismiss = overlay.getByRole("button", { name: "Dismiss" });
-      await expect(dismiss).toBeAttached({ timeout: 15000 });
+      const target = overlay.getByRole("button", { name: control });
+      await expect(target).toBeAttached({ timeout: 15000 });
       // egui reports its root as focused while no widget is; that must not make it a Tab stop.
       await expect(overlay.locator('[tabindex="0"]')).toHaveCount(0);
 
@@ -1180,10 +1184,11 @@ test.describe("egui-web-accesskit E2E", () => {
           if (a.hasAttribute("data-ak-top-modal")) return "dialog";
           return a.getAttribute("aria-label") || (a.tagName === "INPUT" ? "note" : a.tagName);
         });
-      await dismiss.focus();
+      await target.focus();
       await page.keyboard.press("Enter");
-      await expect(dismiss).toHaveCount(0);
-      await expect.poll(focused).toBe(afterRemoval);
+      if (control === "Dismiss") await expect(target).toHaveCount(0);
+      else await expect(target).toBeDisabled();
+      await expect.poll(focused).toBe(afterLoss);
       await page.keyboard.press("Tab");
       await expect.poll(focused).toBe(afterTab);
       await expect(overlay.locator("[data-ak-placeholder]")).toHaveCount(0);
