@@ -308,7 +308,9 @@ pub fn map_node(node: &NodeRef<'_>) -> DomNodeSpec {
         clickable: node.is_clickable(&|_| FilterResult::Include),
         disabled: node.is_disabled(),
         read_only: data.is_read_only(),
-        focusable: node.is_focusable(&|_| FilterResult::Include),
+        // AccessKit counts the focused node as focusable, and egui focuses the root when no
+        // widget has focus; that would make the root a nameless Tab stop.
+        focusable: !node.is_root() && node.is_focusable(&|_| FilterResult::Include),
         heading_level: node.level(),
         modal: node.is_modal(),
         live: data.live().filter(|l| *l != Live::Off),
@@ -513,7 +515,11 @@ impl TreeBridge {
         if let Some(tree) = self.tree.as_mut() {
             let mut collector = DeltaCollector::new(&mut self.specs);
             tree.update_and_process_changes(update, &mut collector);
-            collector.delta
+            let (mut delta, structure_changed) = (collector.delta, collector.structure_changed);
+            if structure_changed {
+                refresh_context_dependent(tree, &mut self.specs, &mut delta);
+            }
+            delta
         } else {
             let tree = Tree::new(update, true);
             let delta = collect_initial_delta(&tree, &mut self.specs);
@@ -652,6 +658,8 @@ fn collect_initial_delta(tree: &Tree, specs: &mut HashMap<NodeId, DomNodeSpec>) 
 struct DeltaCollector<'a> {
     specs: &'a mut HashMap<NodeId, DomNodeSpec>,
     delta: TreeDelta,
+    /// A node was added, removed, or changed role or children in this update.
+    structure_changed: bool,
 }
 
 impl<'a> DeltaCollector<'a> {
@@ -659,12 +667,73 @@ impl<'a> DeltaCollector<'a> {
         Self {
             specs,
             delta: TreeDelta::default(),
+            structure_changed: false,
         }
+    }
+}
+
+/// Roles whose mapping in [`map_node`] reads their ancestors or descendants, so a structural
+/// change elsewhere can change their spec without their own node changing.
+fn is_context_dependent(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::ListBox
+            | Role::ListBoxOption
+            | Role::Tab
+            | Role::TabList
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+            | Role::MenuItemRadio
+            | Role::MenuListOption
+            | Role::Menu
+            | Role::MenuBar
+            | Role::MenuListPopup
+            | Role::Table
+            | Role::Grid
+            | Role::TreeGrid
+            | Role::RowGroup
+            | Role::Row
+            | Role::Cell
+            | Role::GridCell
+            | Role::ColumnHeader
+            | Role::RowHeader
+            | Role::Tree
+            | Role::TreeItem
+    )
+}
+
+/// Re-maps every context-dependent node after a structural change, so its spec matches what
+/// a fresh build of the same tree would produce.
+fn refresh_context_dependent(
+    tree: &Tree,
+    specs: &mut HashMap<NodeId, DomNodeSpec>,
+    delta: &mut TreeDelta,
+) {
+    let mut stack = vec![tree.state().root()];
+    while let Some(node) = stack.pop() {
+        if should_skip_node(&node) {
+            continue;
+        }
+        if is_context_dependent(node.role()) {
+            let spec = map_node(&node);
+            if specs.get(&spec.id) != Some(&spec) {
+                let tag_changed = specs.get(&spec.id).is_some_and(|old| old.tag != spec.tag);
+                let children = collect_dom_children(&node);
+                if tag_changed && !children.is_empty() {
+                    delta.children_ops.push((spec.id, children));
+                }
+                let old = specs.insert(spec.id, spec.clone());
+                delta.upserts.push((old, spec));
+            }
+        }
+        stack.extend(node.children());
     }
 }
 
 impl TreeChangeHandler for DeltaCollector<'_> {
     fn node_added(&mut self, node: &NodeRef<'_>) {
+        self.structure_changed = true;
         if should_skip_node(node) {
             return;
         }
@@ -678,17 +747,45 @@ impl TreeChangeHandler for DeltaCollector<'_> {
     }
 
     fn node_updated(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>) {
-        if should_skip_node(new_node) {
+        if old_node.role() != new_node.role()
+            || old_node.data().children() != new_node.data().children()
+        {
+            self.structure_changed = true;
+        }
+        let (was_skipped, is_skipped) = (should_skip_node(old_node), should_skip_node(new_node));
+        if was_skipped != is_skipped {
+            // A role change to or from `TextRun` adds or drops the node's element without its
+            // parent's child ids changing, so emit the add/remove and re-place the siblings.
+            let id = new_node.locate().0;
+            if is_skipped {
+                if self.specs.remove(&id).is_some() {
+                    self.delta.removals.push(id);
+                }
+            } else {
+                self.node_added(new_node);
+            }
+            if let Some(parent) = new_node.parent() {
+                self.delta
+                    .children_ops
+                    .push((parent.locate().0, collect_dom_children(&parent)));
+            }
+            return;
+        }
+        if is_skipped {
             return;
         }
         let new_spec = map_node(new_node);
-        if self.specs.get(&new_spec.id) != Some(&new_spec) {
+        let old_spec = self.specs.get(&new_spec.id);
+        // A recreated element (e.g. `div` -> `button`) must re-place its children, since
+        // leaf tags hoist them out of the element instead of nesting them.
+        let tag_changed = old_spec.is_some_and(|old| old.tag != new_spec.tag);
+        if old_spec != Some(&new_spec) {
             let old = self.specs.insert(new_spec.id, new_spec.clone());
             self.delta.upserts.push((old, new_spec));
         }
         let old_children = collect_dom_children(old_node);
         let new_children = collect_dom_children(new_node);
-        if old_children != new_children {
+        if old_children != new_children || (tag_changed && !new_children.is_empty()) {
             self.delta
                 .children_ops
                 .push((new_node.locate().0, new_children));
@@ -704,6 +801,7 @@ impl TreeChangeHandler for DeltaCollector<'_> {
     }
 
     fn node_removed(&mut self, node: &NodeRef<'_>) {
+        self.structure_changed = true;
         if should_skip_node(node) {
             return;
         }
@@ -805,6 +903,221 @@ mod tests {
     use super::*;
     use egui::accesskit::{Node as AccessKitNode, TreeInfo as AccessKitTreeInfo};
 
+    #[test]
+    fn tag_change_re_emits_unchanged_children() {
+        let (root_id, label_id, icon_id) = (NodeId(1), NodeId(2), NodeId(3));
+        let label_node = |url: Option<&str>| {
+            let mut n = AccessKitNode::new(Role::Label);
+            n.set_children(vec![icon_id]);
+            if let Some(url) = url {
+                n.set_url(url);
+            }
+            n
+        };
+        let mut root = AccessKitNode::new(Role::Window);
+        root.set_children(vec![label_id]);
+        let mut icon = AccessKitNode::new(Role::Image);
+        icon.set_label("icon");
+
+        let mut bridge = TreeBridge::new();
+        bridge.apply_update(TreeUpdate {
+            nodes: vec![
+                (root_id, root),
+                (label_id, label_node(None)),
+                (icon_id, icon),
+            ],
+            tree: Some(AccessKitTreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        // Same children, but the label becomes a link (`<span>` -> leaf `<a>`).
+        let ops = bridge.apply_update(TreeUpdate {
+            nodes: vec![(label_id, label_node(Some("https://example.com")))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+
+        assert_eq!(find_upsert(&ops, |s| s.id == label_id).tag, DomTag::Anchor);
+        assert!(ops.contains(&DomOp::SetChildren {
+            parent: label_id,
+            children: vec![icon_id],
+        }));
+    }
+
+    /// Replays the emitted `DomOp`s onto a model DOM over random full-tree updates (nodes added,
+    /// removed, moved and changing role) and checks it matches the tree after every update.
+    #[test]
+    fn dom_ops_keep_a_model_dom_in_sync_with_random_tree_updates() {
+        const ROLES: [Role; 18] = [
+            Role::Group,
+            Role::Label,
+            Role::Button,
+            Role::ListBox,
+            Role::ListBoxOption,
+            Role::TextInput,
+            Role::Window,
+            Role::Heading,
+            Role::TextRun,
+            Role::Tab,
+            Role::TabList,
+            Role::Menu,
+            Role::MenuItem,
+            Role::Grid,
+            Role::Row,
+            Role::Cell,
+            Role::Tree,
+            Role::TreeItem,
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+
+        for _run in 0..200 {
+            let mut bridge = TreeBridge::new();
+            let mut model: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for step in 0..25 {
+                // Random tree over ids 2..=13 under root 1; TextRun only as a leaf, like egui.
+                let root_id = NodeId(1);
+                let count = 1 + next(12);
+                let mut ids: Vec<u64> = (2..=13).collect();
+                for i in (1..ids.len()).rev() {
+                    ids.swap(i, next(i + 1));
+                }
+                let ids: Vec<NodeId> = ids[..count].iter().map(|&n| NodeId(n)).collect();
+                let mut roles = HashMap::new();
+                let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    let parents: Vec<NodeId> = std::iter::once(root_id)
+                        .chain(ids[..i].iter().copied())
+                        .filter(|p| roles.get(p) != Some(&Role::TextRun))
+                        .collect();
+                    let parent = parents[next(parents.len())];
+                    children.entry(parent).or_default().push(id);
+                    roles.insert(id, ROLES[next(ROLES.len())]);
+                }
+                // A node that got children cannot stay a TextRun leaf.
+                for (id, role) in roles.iter_mut() {
+                    if *role == Role::TextRun && children.contains_key(id) {
+                        *role = Role::Group;
+                    }
+                }
+                let mut nodes = Vec::new();
+                let mut root = AccessKitNode::new(Role::Window);
+                root.set_children(children.get(&root_id).cloned().unwrap_or_default());
+                nodes.push((root_id, root));
+                for &id in &ids {
+                    let mut node = AccessKitNode::new(roles[&id]);
+                    node.set_children(children.get(&id).cloned().unwrap_or_default());
+                    if roles[&id] == Role::TextRun {
+                        // AccessKit requires a text run's value and character lengths.
+                        node.set_value("ab");
+                        node.set_character_lengths([1, 1]);
+                    }
+                    if next(3) == 0 {
+                        node.set_label(format!("n{}", id.0));
+                    }
+                    if roles[&id] == Role::Label && next(2) == 0 {
+                        node.set_url("https://example.com");
+                    }
+                    if roles[&id] == Role::Button && next(2) == 0 {
+                        node.set_toggled(Toggled::True);
+                    }
+                    nodes.push((id, node));
+                }
+
+                let update = TreeUpdate {
+                    nodes,
+                    tree: Some(AccessKitTreeInfo::new(root_id)),
+                    tree_id: TreeId::ROOT,
+                    focus: root_id,
+                };
+                // Differential oracle: incremental specs must equal a from-scratch build.
+                let mut fresh = TreeBridge::new();
+                fresh.apply_update(update.clone());
+                let ops = bridge.apply_update(update);
+                for op in ops {
+                    match op {
+                        DomOp::Upsert(spec) => {
+                            model.entry(spec.id).or_default();
+                        }
+                        DomOp::SetChildren { parent, children } => {
+                            assert!(
+                                model.contains_key(&parent),
+                                "children for unknown {parent:?}"
+                            );
+                            for child in &children {
+                                assert!(model.contains_key(child), "unknown child {child:?}");
+                            }
+                            model.insert(parent, children);
+                        }
+                        DomOp::Remove(id) => {
+                            model.remove(&id);
+                        }
+                        DomOp::SetFocus(_) => {}
+                    }
+                }
+
+                // Expected DOM: every non-TextRun node, with its non-TextRun children.
+                let mut expected: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for id in std::iter::once(root_id).chain(ids.iter().copied()) {
+                    if roles.get(&id) == Some(&Role::TextRun) {
+                        continue;
+                    }
+                    let kids = children.get(&id).cloned().unwrap_or_default();
+                    let kids = kids
+                        .into_iter()
+                        .filter(|k| roles.get(k) != Some(&Role::TextRun))
+                        .collect();
+                    expected.insert(id, kids);
+                }
+                assert_eq!(model, expected, "run {_run} step {step}");
+                let spec_ids: std::collections::HashSet<_> = bridge.specs.keys().copied().collect();
+                let expected_ids: std::collections::HashSet<_> = expected.keys().copied().collect();
+                assert_eq!(
+                    spec_ids, expected_ids,
+                    "stale specs at run {_run} step {step}"
+                );
+                for (id, spec) in &fresh.specs {
+                    assert_eq!(
+                        bridge.specs.get(id),
+                        Some(spec),
+                        "incremental spec differs from a fresh build at run {_run} step {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_dependent_roles_follow_a_parent_role_change() {
+        let (root_id, group_id, tab_id) = (NodeId(1), NodeId(2), NodeId(3));
+        let update = |group_role: Role| {
+            let mut root = AccessKitNode::new(Role::Window);
+            root.set_children(vec![group_id]);
+            let mut group = AccessKitNode::new(group_role);
+            group.set_children(vec![tab_id]);
+            let mut tab = AccessKitNode::new(Role::Tab);
+            tab.set_label("Tab A");
+            TreeUpdate {
+                nodes: vec![(root_id, root), (group_id, group), (tab_id, tab)],
+                tree: Some(AccessKitTreeInfo::new(root_id)),
+                tree_id: TreeId::ROOT,
+                focus: root_id,
+            }
+        };
+        let mut bridge = TreeBridge::new();
+        bridge.apply_update(update(Role::Group));
+        assert_eq!(bridge.specs[&tab_id].aria_role, None);
+        // Only the parent changes, but the tab's role depends on having a TabList ancestor.
+        let ops = bridge.apply_update(update(Role::TabList));
+        assert_eq!(find_upsert(&ops, |s| s.id == tab_id).aria_role, Some("tab"));
+    }
+
     fn find_upsert(ops: &[DomOp], pred: impl Fn(&DomNodeSpec) -> bool) -> &DomNodeSpec {
         ops.iter()
             .find_map(|op| match op {
@@ -812,6 +1125,23 @@ mod tests {
                 _ => None,
             })
             .expect("expected matching DomOp::Upsert")
+    }
+
+    #[test]
+    fn root_is_not_focusable_while_egui_reports_it_focused() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ui.button("OK");
+        });
+        let update = output.platform_output.accesskit_update.take().unwrap();
+        output.drop_without_applying_deltas();
+        let root = update.tree.as_ref().unwrap().root;
+        assert_eq!(update.focus, root, "nothing focused: egui reports the root");
+
+        let ops = TreeBridge::new().apply_update(update);
+        assert!(!find_upsert(&ops, |s| s.id == root).focusable);
+        assert!(find_upsert(&ops, |s| s.label.as_deref() == Some("OK")).focusable);
     }
 
     #[test]
