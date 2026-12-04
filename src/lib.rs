@@ -32,10 +32,23 @@
 //! # Shadow DOM & Manual Teardown
 //!
 //! - When `<canvas>` lives inside a `ShadowRoot`, construct the plugin with
-//!   `WebAccessKitPlugin::from_canvas(canvas)` on `wasm32`.
+//!   `WebAccessKitPlugin::from_canvas(canvas)` on `wasm32`, or
+//!   `WebAccessKitPlugin::from_canvas_with_config(canvas, config)` to pass a
+//!   [`WebAccessKitConfig`].
 //! - When tearing down an `egui::Context` outside `eframe::WebRunner::destroy` (or on earlier
 //!   `egui` versions without `Plugin::on_exit`), call [`WebAccessKitPlugin::teardown`] to detach
 //!   all DOM listeners and break the repaint-wakeup reference cycle.
+//!
+//! # Lazy Activation
+//!
+//! [`WebAccessKitPlugin::new_lazy`] (or [`WebAccessKitConfig::with_lazy`]) defers building the
+//! AccessKit tree until a screen reader user activates an invisible toggle button, or until
+//! [`WebAccessKitPlugin::activate`] is called.
+//!
+//! # Related Crates
+//!
+//! [`egui-focus-recovery`](https://docs.rs/egui-focus-recovery/0.35) moves keyboard focus to the
+//! next control when `egui` removes or disables the focused one; this bridge follows that focus.
 
 #![warn(missing_docs)]
 
