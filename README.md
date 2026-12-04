@@ -1,6 +1,13 @@
 # egui-web-accesskit
 
+[![crates.io](https://img.shields.io/crates/v/egui-web-accesskit.svg)](https://crates.io/crates/egui-web-accesskit)
+[![docs.rs](https://docs.rs/egui-web-accesskit/badge.svg?version=0.37)](https://docs.rs/egui-web-accesskit/0.37)
+[![CI](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml?query=branch%3Amain)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/egui-web-accesskit.svg)](#license)
+
 A drop-in `egui::Plugin` that mirrors `egui`'s AccessKit tree to a real HTML/ARIA DOM overlay when running on `wasm32`, giving screen readers and browser accessibility tools visibility into `egui` widgets without patching `egui` or `eframe`.
+
+**[Try the live demo](https://spodeian.github.io/egui-web-accesskit/)** with a screen reader, or inspect the mirrored DOM in your browser's developer tools.
 
 ## Version Compatibility
 
@@ -107,3 +114,9 @@ See [examples/demo/README.md](examples/demo/README.md) to run the interactive `e
 - **Role coverage:** Core interactive controls (`Button` including toggle `aria-pressed`, `DisclosureTriangle`, `Tab`/`TabList`/`TabPanel`, `Menu`/`MenuBar`/`MenuItem*`, `CheckBox` including mixed tri-state, `Switch`, `RadioButton`/`RadioGroup`, `ComboBox`/`EditableComboBox` with `ListBox`/`option`, `Table`/`Grid`/`TreeGrid` with `Row`/`Cell`/`GridCell`/`Header`, `Tree`/`TreeItem`, `Slider` stepped and unstepped, `SpinButton`/`DragValue`, `ProgressIndicator`, single-line, multiline, and password `TextEdit`, `Label`, `Image`, `Link`, landmarks, `Window`, `Dialog`/`AlertDialog` with `aria-modal` + `inert`, `Alert`/`Status` with `aria-live`, headings with `aria-level`, and lists) and rich ARIA metadata (`aria-required`, `aria-invalid`, `aria-errormessage`, `aria-describedby`, `aria-activedescendant`, `aria-orientation`, `aria-posinset`, `aria-setsize`, `aria-rowcount`/`aria-colcount`, `aria-rowindex`/`aria-colindex`) are mirrored with hierarchy context guards.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

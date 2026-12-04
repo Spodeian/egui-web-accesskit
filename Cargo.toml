@@ -7,9 +7,11 @@ license = "MIT OR Apache-2.0"
 description = "Drop-in egui Plugin that mirrors AccessKit trees to the browser DOM on wasm32"
 readme = "README.md"
 repository = "https://github.com/Spodeian/egui-web-accesskit"
+homepage = "https://spodeian.github.io/egui-web-accesskit/"
+documentation = "https://docs.rs/egui-web-accesskit"
 keywords = ["egui", "accesskit", "accessibility", "wasm", "web"]
 categories = ["accessibility", "gui", "wasm"]
-exclude = ["/.cargo", "/.github", "/e2e", "/examples"]
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [package.metadata.docs.rs]
 default-target = "wasm32-unknown-unknown"
