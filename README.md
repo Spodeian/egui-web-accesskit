@@ -17,7 +17,7 @@ This repository mirrors `egui`'s minor version so there are no feature flags to 
 | --- | --- | --- |
 | `0.37` | `0.37` | `main` / `v0.37.5` |
 | `0.36` | `0.36` | `egui-0.36` / `v0.36.5` |
-| `0.35` | `0.35` | `egui-0.35` / `v0.35.5` |
+| `0.35` | `0.35` | `egui-0.35` / `v0.35.6` |
 
 ## Quick Start
 
