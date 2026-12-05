@@ -207,14 +207,20 @@ jobs:
           retention-days: 14
 
   deploy:
-    name: Publish this branch's own demo page (gh-pages)
+    name: Publish the demo page (latest main only)
     needs: [check, licenses, e2e]
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-    env:
-      BRANCH: ${{ github.ref_name }}
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -233,64 +239,21 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build this branch's demo under its own path
+      - name: Build the demo for the project page path
         run: |
-          set -euo pipefail
-          examples/demo/build-dist.sh "/${{ github.event.repository.name }}/$BRANCH/"
-      - name: Publish to gh-pages/$BRANCH only
-        run: |
-          set -euo pipefail
-          repo_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Each branch only writes its own directory, so a rejected push is simply redone on top
-          # of the newer gh-pages. Nothing is cancelled or dropped.
-          for attempt in 1 2 3 4 5 6; do
-            rm -rf "$RUNNER_TEMP/pages"
-            if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null; then
-              git clone --depth 1 --branch gh-pages "$repo_url" "$RUNNER_TEMP/pages"
-            else
-              git init -b gh-pages "$RUNNER_TEMP/pages"
-              git -C "$RUNNER_TEMP/pages" remote add origin "$repo_url"
-            fi
-            cd "$RUNNER_TEMP/pages"
-            touch .nojekyll
-            rm -rf "$BRANCH" && mkdir -p "$BRANCH"
-            cp -r "$GITHUB_WORKSPACE/examples/demo/dist/." "$BRANCH/"
-            echo "$GITHUB_SHA" > "$BRANCH/version.txt"
-            {
-              echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-              echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
-              echo '<title>egui-web-accesskit demos</title></head><body><main>'
-              echo '<h1>egui-web-accesskit demos</h1>'
-              echo '<p>Each link is the wasm demo built from that branch, on its own page.</p><ul>'
-              for d in */; do d="${d%/}"; echo "<li><a href=\"./$d/\">$d</a></li>"; done
-              echo '</ul></main></body></html>'
-            } > index.html
-            git add -A
-            git commit -qm "Publish $BRANCH demo ($GITHUB_SHA)"
-            git push origin gh-pages && exit 0
-            cd "$GITHUB_WORKSPACE"; sleep $((attempt * 5))
-          done
-          echo "could not publish after retries"; exit 1
-
-  pages:
-    name: Ask main to serve gh-pages
-    needs: deploy
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - run: gh workflow run pages.yml --ref main
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          examples/demo/build-dist.sh "/${{ github.event.repository.name }}/"
+          echo "$GITHUB_SHA" > examples/demo/dist/version.txt
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: examples/demo/dist
+      - id: deployment
+        uses: actions/deploy-pages@v5
 
   smoke:
-    name: Post-deploy smoke test (this branch's live page)
-    needs: pages
-    if: github.event_name != 'pull_request'
+    name: Post-deploy smoke test (live page)
+    needs: deploy
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -303,10 +266,10 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chrome
-      - name: Smoke test this branch's deployed page
+      - name: Smoke test the deployed page
         working-directory: e2e
         env:
-          PW_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/${{ github.ref_name }}/
+          PW_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: |
           # Wait until the live page serves this commit (version.txt), not an older deployment.
           for i in $(seq 1 60); do

@@ -7,6 +7,11 @@ The crate versions mirror `egui`'s minor version:
 - `0.36.x` (`egui-0.36` branch) targets `egui` / `eframe` `0.36`
 - `0.35.x` (`egui-0.35` branch) targets `egui` / `eframe` `0.35`
 
+## Unreleased
+
+### Changed
+- CI: the live demo page is built and published from `main` only (the latest working version), straight to GitHub Pages. The shared `gh-pages` branch and the per-branch demo pages are gone.
+
 ## 0.37.6 / 0.36.6 / 0.35.6
 
 ### Changed
