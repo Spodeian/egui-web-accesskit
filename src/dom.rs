@@ -730,7 +730,7 @@ impl WebDomBridge {
                     observers.push(border);
                 }
                 // Moving padding or border from one side to the other moves the content box
-                // without resizing or moving either box. shortcut: catches changes to the
+                // without resizing or moving either box. Known limitation: this catches changes to the
                 // canvas's own `style` or `class` only, not an ancestor rule that does the same.
                 let style_observer =
                     web_sys::MutationObserver::new(closure.as_ref().unchecked_ref())
@@ -1694,7 +1694,7 @@ impl WebDomBridge {
 
     /// While an ancestor clips the canvas the move observer has blind spots: a move back toward
     /// the hidden side can leave the visible ratio unchanged. Compare the rect on each update
-    /// then. shortcut: such a move while egui is idle is caught at the next update only.
+    /// then. Known limitation: such a move while egui is idle is caught at the next update only.
     fn clipped_canvas_moved(&self) -> bool {
         let (Some(mo), Some(canvas)) = (&self.move_observer, &self.canvas) else {
             return false;
@@ -2038,7 +2038,8 @@ impl WebDomBridge {
     }
 }
 
-/// Updates a DOM-focused text field keeps its DOM selection against egui's focus-gain reset.
+/// Number of updates for which a DOM-focused text field keeps its DOM selection against egui's
+/// focus-gain cursor reset.
 /// egui 0.37 / 0.35 reset the cursor in the first update after focus, egui 0.36 in the second.
 const FOCUS_SELECTION_UPDATES: u8 = 3;
 
