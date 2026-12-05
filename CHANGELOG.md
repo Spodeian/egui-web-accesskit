@@ -7,6 +7,11 @@ The crate versions mirror `egui`'s minor version:
 - `0.36.x` (`egui-0.36` branch) targets `egui` / `eframe` `0.36`
 - `0.35.x` (`egui-0.35` branch) targets `egui` / `eframe` `0.35`
 
+## Unreleased
+
+### Changed
+- CI: this branch no longer publishes a demo page; the live demo is built from `main` only.
+
 ## 0.37.6 / 0.36.6 / 0.35.6
 
 ### Changed
