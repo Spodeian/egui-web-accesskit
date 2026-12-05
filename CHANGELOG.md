@@ -7,6 +7,11 @@ The crate versions mirror `egui`'s minor version:
 - `0.36.x` (`egui-0.36` branch) targets `egui` / `eframe` `0.36`
 - `0.35.x` (`egui-0.35` branch) targets `egui` / `eframe` `0.35`
 
+## 0.37.6 / 0.36.6 / 0.35.6
+
+### Changed
+- Documentation only: source comments that read as informal notes now say "Known limitation", and one constant's documentation sentence is corrected. No behaviour change.
+
 ## 0.37.5 / 0.36.5 / 0.35.5
 
 ### Added
