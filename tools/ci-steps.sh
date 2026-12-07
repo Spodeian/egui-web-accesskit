@@ -17,7 +17,7 @@ else
 fi
 step "licences and advisories" cargo deny --all-features check licenses advisories
 if command -v trunk >/dev/null && command -v wasm-opt >/dev/null && command -v npx >/dev/null; then
-  step "e2e" bash -c 'examples/demo/build-dist.sh / && cd e2e && npm ci && npm run format:check && npx playwright install chrome && npm test'
+  step "e2e" bash -c 'MSYS_NO_PATHCONV=1 examples/demo/build-dist.sh / && cd e2e && npm ci && npm run format:check -- --end-of-line auto &&npx playwright install chrome && npm test'
 else
   missing "e2e" "trunk wasm-opt npx"
 fi
