@@ -11,7 +11,7 @@ A drop-in `egui::Plugin` that mirrors `egui`'s AccessKit tree to a real HTML/ARI
 
 ## Version Compatibility
 
-This repository mirrors `egui`'s minor version so there are no feature flags to juggle:
+This repository mirrors `egui`'s minor version so there are no feature flags to juggle. **Versioning policy:** `major.minor` follows `egui`, and `patch` is ours; any breaking change of ours waits for the next `egui` minor.
 
 | `egui` / `eframe` | `egui-web-accesskit` | Branch / Tag |
 | --- | --- | --- |
@@ -24,20 +24,30 @@ This repository mirrors `egui`'s minor version so there are no feature flags to 
 Add the crate version matching your `egui` / `eframe` dependency to `Cargo.toml` and register `WebAccessKitPlugin` once during app setup (for example inside `eframe`'s `CreationContext` callback):
 
 ```toml
-[dependencies]
+# crates/web/Cargo.toml
+[features]
+default = ["accesskit"]
+accesskit = ["eframe/accesskit", "dep:egui-web-accesskit"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 # For egui / eframe 0.37:
-egui-web-accesskit = "0.37"
+egui-web-accesskit = { version = "0.37", optional = true }
 
 # Or pin a version-mirrored branch from git:
-# egui-web-accesskit = { git = "https://github.com/Spodeian/egui-web-accesskit", branch = "egui-0.36" }
+# egui-web-accesskit = { git = "https://github.com/Spodeian/egui-web-accesskit", branch = "egui-0.36", optional = true }
 ```
+
+**Minimal `main.rs`:**
 
 ```rust
 use egui_web_accesskit::WebAccessKitPlugin;
 
 // Inside your eframe creation callback (`cc`):
+#[cfg(feature = "accesskit")]
 cc.egui_ctx.add_plugin(WebAccessKitPlugin::new("the_canvas_id"));
 ```
+
+**Browser support:** Chromium, Firefox, and WebKit (all covered by the Playwright end-to-end suite in `e2e/`).
 
 For canvases hosted inside a `ShadowRoot` on `wasm32`, construct with `WebAccessKitPlugin::from_canvas(canvas)`, or `WebAccessKitPlugin::from_canvas_with_config(canvas, config)` to pass setup options.
 To defer AccessKit tree building until a screen reader user activates the lightweight toggle control (or until you call `WebAccessKitPlugin::activate(&ctx)`), use `WebAccessKitPlugin::new_lazy("the_canvas_id")` or `WebAccessKitConfig::new("the_canvas_id").with_lazy(true)`.
@@ -87,7 +97,7 @@ ui.ctx().accesskit_node_builder(docs.id, |node| {
 - **Canvas sizing, outer scroll, and zoom:** Mirrored children use `position: fixed` in egui's physical pixels (resolved against the overlay, so nested bounded containers such as `egui::Window` add no extra offset) inside an `overflow: hidden; contain: strict` overlay synced to the canvas content box and scaled to CSS pixels by a single `transform: scale(...)` (via `getBoundingClientRect()`, `clientLeft`/`clientTop`/`clientWidth`/`clientHeight` plus computed padding, `1 / devicePixelRatio` to match eframe's pointer mapping, `window` scroll/resize, `ResizeObserver` on the canvas content and border boxes, and an `IntersectionObserver` that notices the canvas moving without resizing), so outer page scrolling is O(1) (container `left`/`top` only), host CSS layout shifts stay aligned while `egui` is idle, and `ctx.set_zoom_factor(...)` scales accurately.
 - **Shadow DOM:** `WebAccessKitPlugin::from_canvas(canvas)` attaches the overlay inside the canvas's parent `ShadowRoot` and resolves focus against `shadowRoot.activeElement`.
 - **Password fields:** Plaintext is never written into `DomNodeSpec` or DOM attributes. The mirrored `<input type="password">` holds one ASCII `*` per character (Chromium exposes one mask glyph per character to assistive tech, so multi-byte bullets would be read as several glyphs each). User edits are translated via diffed UTF-16 `SetTextSelection` + `ReplaceSelectedText` (or fallback paste on `0.35`/`0.36`, and `SetValue` / select-all paste when replacing all text) without leaking plaintext.
-- **Removed or disabled focused controls:** When egui removes or disables the control that has keyboard focus, the bridge focuses the app's root region, as native egui does. To move focus to the next control instead, on every platform, add the [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery) plugin (`egui-focus-recovery = "0.37"`, then `cc.egui_ctx.add_plugin(egui_focus_recovery::FocusRecoveryPlugin::default())`): the bridge follows egui's focus, and the end-to-end tests run both plugins together.
+- **Removed or disabled focused controls (enforces, not defers):** `egui-web-accesskit` has no focus-policy option of its own; the focus owner decides (`egui-focus-recovery` when registered, `egui` otherwise). When a focused node is removed or disabled in the hidden DOM, the browser drops `document.activeElement` to `document.body` (or leaves focus on a now-disabled element until the next fixup) instead of following `egui`'s focus change, so the bridge **enforces** the owner's choice by re-applying DOM focus to the node `egui` (or [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery)) selected — the next control when `FocusRecoveryPlugin` is registered (`egui-focus-recovery = "0.37"`), or `egui`'s root/dialog placeholder otherwise. Both configurations are verified by the end-to-end tests in Chromium and Firefox.
 - **Dialogs and keyboard focus:** Opening a modal marks the background `inert`, which would otherwise drop DOM focus to `document.body` when it was on the trigger button. For DOM-driven opens the bridge moves focus to the dialog's first control, traps `Tab` / `Shift+Tab` inside it, and returns focus to the opener when it closes.
 - **Text field names and autocomplete:** `aria-label` is only rewritten when the accessible name changes, so typing and Backspace do not re-announce the field. `aria-autocomplete` is mirrored only when the application explicitly sets `Node::set_auto_complete`.
 - **IME & focus coordination:** Clicking or typing directly on `<canvas>` leaves focus on `<canvas>` / `eframe::TextAgent`; when editing inside a mirrored DOM `<input>` / `<textarea>`, `InputEvent.isComposing` pauses `egui` value sync until `compositionend` commits.
