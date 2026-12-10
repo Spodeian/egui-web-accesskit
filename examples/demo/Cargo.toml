@@ -15,7 +15,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui = "0.37.0"
+egui = "0.38.0"
 egui-web-accesskit = { path = "../.." }
 egui-focus-recovery = "0.37"
 wasm-bindgen = "0.2"
