@@ -3,11 +3,20 @@
 All notable changes to `egui-web-accesskit` are documented here.
 The crate versions mirror `egui`'s minor version:
 
-- `0.37.x` (`main` branch) targets `egui` / `eframe` `0.37`
+- `0.38.x` (`main` branch) targets `egui` / `eframe` `0.38`
+- `0.37.x` (`egui-0.37` branch) targets `egui` / `eframe` `0.37`
 - `0.36.x` (`egui-0.36` branch) targets `egui` / `eframe` `0.36`
 - `0.35.x` (`egui-0.35` branch) targets `egui` / `eframe` `0.35`
 
 ## Unreleased
+
+## 0.38.0
+
+### Changed
+- Updated `egui` / `eframe` target compatibility to `0.38` (`E1`).
+- Protected browser focus inside `eframe`'s `egui::EmbeddedView` containers (`[data-egui-embedded-view-container]`): DOM tree updates no longer steal focus back into the AccessKit mirror while an embedded view holds active browser focus (`focus_in_embedded_view` / `should_apply_focus_change`).
+- Verified `eframe` 0.38 web lifecycle (`beforeunload` calling `on_exit`, `<canvas>` `user-select: none` / `dragstart` isolation), `CollapsingHeader` atoms, and IME focus-preservation compatibility.
+- Updated `e2e` dev dependencies (`@playwright/test` `1.65.2`, `prettier` `3.10.2`) and `examples/demo` against `egui-focus-recovery` `0.38.0`.
 
 ## 0.37.7
 

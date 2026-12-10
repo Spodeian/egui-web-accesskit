@@ -159,6 +159,19 @@ impl FocusMachine {
     }
 }
 
+/// Whether `apply_update` should mirror a focus change from egui into the overlay DOM.
+///
+/// Embedded views (added in egui 0.38) own browser focus while focus is inside
+/// `[data-egui-embedded-view-container]`, so DOM updates must not pull focus back out.
+pub(crate) fn should_apply_focus_change(
+    had_dom_focus: bool,
+    has_dom_focus: bool,
+    dom_action_in_flight: bool,
+    in_embedded_view: bool,
+) -> bool {
+    !in_embedded_view && (had_dom_focus || has_dom_focus || dom_action_in_flight)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +325,15 @@ mod tests {
         page.focus.set(FocusAt::Overlay { inert: false });
         assert_eq!(m.before_update(&page), None, "already in the mirror");
         assert!(m.idle());
+    }
+
+    #[test]
+    fn focus_changes_do_not_steal_from_embedded_views() {
+        assert!(!should_apply_focus_change(false, false, true, true));
+        assert!(!should_apply_focus_change(true, true, true, true));
+        assert!(should_apply_focus_change(false, false, true, false));
+        assert!(should_apply_focus_change(true, false, false, false));
+        assert!(should_apply_focus_change(false, true, false, false));
+        assert!(!should_apply_focus_change(false, false, false, false));
     }
 }

@@ -11,7 +11,8 @@
 //!
 //! | `egui` / `eframe` | `egui-web-accesskit` | Branch |
 //! | --- | --- | --- |
-//! | `0.37` | `0.37` | `main` |
+//! | `0.38` | `0.38` | `main` |
+//! | `0.37` | `0.37` | `egui-0.37` |
 //! | `0.36` | `0.36` | `egui-0.36` |
 //! | `0.35` | `0.35` | `egui-0.35` |
 //!
@@ -47,7 +48,7 @@
 //!
 //! # Related Crates
 //!
-//! [`egui-focus-recovery`](https://docs.rs/egui-focus-recovery/0.37) moves keyboard focus to the
+//! [`egui-focus-recovery`](https://docs.rs/egui-focus-recovery/0.38) moves keyboard focus to the
 //! next control when `egui` removes or disables the focused one; this bridge follows that focus.
 
 #![warn(missing_docs)]

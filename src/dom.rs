@@ -17,7 +17,7 @@ use crate::attrs::{
     InteractionKind, attribute_changes, disclosure, dom_attributes, dom_element_id, is_stepper,
     natively_focusable, text_content,
 };
-use crate::focus::{FocusAction, FocusAt, FocusEnv, FocusMachine};
+use crate::focus::{FocusAction, FocusAt, FocusEnv, FocusMachine, should_apply_focus_change};
 use crate::mapper::{
     DomNodeSpec, DomTag, TreeBridge, TreeDelta, click_action, decrement_action, focus_action,
     increment_action, replace_selected_text_action, scroll_action, scroll_into_view_action,
@@ -1177,6 +1177,16 @@ impl WebDomBridge {
             .is_some_and(|active| self.container.contains(Some(active.as_ref())))
     }
 
+    fn focus_in_embedded_view(&self) -> bool {
+        active_element_for(self.container.as_ref(), &self.document).is_some_and(|active| {
+            active
+                .closest("[data-egui-embedded-view-container]")
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    }
+
     pub(crate) fn apply_update(&mut self, update: egui::accesskit::TreeUpdate) {
         if !self.activated {
             return;
@@ -1209,7 +1219,12 @@ impl WebDomBridge {
         }
         let saw_focus_op = focus_change.is_some();
         if let Some(target) = focus_change
-            && (had_dom_focus || self.has_dom_focus() || self.dom_action_in_flight)
+            && should_apply_focus_change(
+                had_dom_focus,
+                self.has_dom_focus(),
+                self.dom_action_in_flight,
+                self.focus_in_embedded_view(),
+            )
         {
             self.set_focus(target);
         }
