@@ -9,7 +9,11 @@ The crate versions mirror `egui`'s minor version:
 
 ## Unreleased
 
+## 0.37.7
+
 ### Changed
+- Release automation: added tag-triggered crates.io trusted publishing workflow (`.github/workflows/release.yml`).
+- Documentation and CI: finished crates.io checklist and documented `egui-web-accesskit`'s focus enforcement policy with `egui-focus-recovery` (P6a–P6c).
 - CI: the live demo page is built and published from `main` only (the latest working version), straight to GitHub Pages. The shared `gh-pages` branch and the per-branch demo pages are gone.
 
 ## 0.37.6 / 0.36.6 / 0.35.6
