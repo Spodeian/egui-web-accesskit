@@ -1,4 +1,4 @@
-# Weekly, grouped, into `dev` (plan section 12.2). spodeian-* and sml-* are moved by the core bump PRs.
+# Weekly, grouped, into main (plan section 12.2). spodeian-* and sml-* are moved by the core bump PRs.
 version: 2
 updates:
   - package-ecosystem: cargo

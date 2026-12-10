@@ -1,7 +1,7 @@
 # egui-web-accesskit
 
 [![crates.io](https://img.shields.io/crates/v/egui-web-accesskit.svg)](https://crates.io/crates/egui-web-accesskit)
-[![docs.rs](https://docs.rs/egui-web-accesskit/badge.svg?version=0.37)](https://docs.rs/egui-web-accesskit/0.37)
+[![docs.rs](https://docs.rs/egui-web-accesskit/badge.svg?version=0.38)](https://docs.rs/egui-web-accesskit/0.38)
 [![CI](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Spodeian/egui-web-accesskit/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/egui-web-accesskit.svg)](#license)
 
@@ -15,7 +15,8 @@ This repository mirrors `egui`'s minor version so there are no feature flags to 
 
 | `egui` / `eframe` | `egui-web-accesskit` | Branch / Tag |
 | --- | --- | --- |
-| `0.37` | `0.37` | `main` / `v0.37.6` |
+| `0.38` | `0.38` | `main` / `v0.38.0` |
+| `0.37` | `0.37` | `egui-0.37` / `v0.37.7` |
 | `0.36` | `0.36` | `egui-0.36` / `v0.36.5` |
 | `0.35` | `0.35` | `egui-0.35` / `v0.35.5` |
 
@@ -30,11 +31,11 @@ default = ["accesskit"]
 accesskit = ["eframe/accesskit", "dep:egui-web-accesskit"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# For egui / eframe 0.37:
-egui-web-accesskit = { version = "0.37", optional = true }
+# For egui / eframe 0.38:
+egui-web-accesskit = { version = "0.38", optional = true }
 
 # Or pin a version-mirrored branch from git:
-# egui-web-accesskit = { git = "https://github.com/Spodeian/egui-web-accesskit", branch = "egui-0.36", optional = true }
+# egui-web-accesskit = { git = "https://github.com/Spodeian/egui-web-accesskit", branch = "egui-0.37", optional = true }
 ```
 
 **Minimal `main.rs`:**
@@ -97,7 +98,8 @@ ui.ctx().accesskit_node_builder(docs.id, |node| {
 - **Canvas sizing, outer scroll, and zoom:** Mirrored children use `position: fixed` in egui's physical pixels (resolved against the overlay, so nested bounded containers such as `egui::Window` add no extra offset) inside an `overflow: hidden; contain: strict` overlay synced to the canvas content box and scaled to CSS pixels by a single `transform: scale(...)` (via `getBoundingClientRect()`, `clientLeft`/`clientTop`/`clientWidth`/`clientHeight` plus computed padding, `1 / devicePixelRatio` to match eframe's pointer mapping, `window` scroll/resize, `ResizeObserver` on the canvas content and border boxes, and an `IntersectionObserver` that notices the canvas moving without resizing), so outer page scrolling is O(1) (container `left`/`top` only), host CSS layout shifts stay aligned while `egui` is idle, and `ctx.set_zoom_factor(...)` scales accurately.
 - **Shadow DOM:** `WebAccessKitPlugin::from_canvas(canvas)` attaches the overlay inside the canvas's parent `ShadowRoot` and resolves focus against `shadowRoot.activeElement`.
 - **Password fields:** Plaintext is never written into `DomNodeSpec` or DOM attributes. The mirrored `<input type="password">` holds one ASCII `*` per character (Chromium exposes one mask glyph per character to assistive tech, so multi-byte bullets would be read as several glyphs each). User edits are translated via diffed UTF-16 `SetTextSelection` + `ReplaceSelectedText` (or fallback paste on `0.35`/`0.36`, and `SetValue` / select-all paste when replacing all text) without leaking plaintext.
-- **Removed or disabled focused controls (enforces, not defers):** `egui-web-accesskit` has no focus-policy option of its own; the focus owner decides (`egui-focus-recovery` when registered, `egui` otherwise). When a focused node is removed or disabled in the hidden DOM, the browser drops `document.activeElement` to `document.body` (or leaves focus on a now-disabled element until the next fixup) instead of following `egui`'s focus change, so the bridge **enforces** the owner's choice by re-applying DOM focus to the node `egui` (or [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery)) selected — the next control when `FocusRecoveryPlugin` is registered (`egui-focus-recovery = "0.37"`), or `egui`'s root/dialog placeholder otherwise. Both configurations are verified by the end-to-end tests in Chromium and Firefox.
+- **Removed or disabled focused controls (enforces, not defers):** `egui-web-accesskit` has no focus-policy option of its own; the focus owner decides (`egui-focus-recovery` when registered, `egui` otherwise). When a focused node is removed or disabled in the hidden DOM, the browser drops `document.activeElement` to `document.body` (or leaves focus on a now-disabled element until the next fixup) instead of following `egui`'s focus change, so the bridge **enforces** the owner's choice by re-applying DOM focus to the node `egui` (or [`egui-focus-recovery`](https://github.com/Spodeian/egui-focus-recovery)) selected — the next control when `FocusRecoveryPlugin` is registered (`egui-focus-recovery = "0.38"`), or `egui`'s root/dialog placeholder otherwise. Both configurations are verified by the end-to-end tests in Chromium and Firefox.
+- **Embedded views (`egui::EmbeddedView` in `0.38`):** `eframe`'s web runner hosts below-canvas views inside `[data-egui-embedded-view-container]` and manages their pointer routing and canvas focus restoration separately. The overlay leaves pointer events pass-through (`pointer-events: none`) and avoids applying egui focus changes to the mirror while browser focus lives inside `[data-egui-embedded-view-container]`.
 - **Dialogs and keyboard focus:** Opening a modal marks the background `inert`, which would otherwise drop DOM focus to `document.body` when it was on the trigger button. For DOM-driven opens the bridge moves focus to the dialog's first control, traps `Tab` / `Shift+Tab` inside it, and returns focus to the opener when it closes.
 - **Text field names and autocomplete:** `aria-label` is only rewritten when the accessible name changes, so typing and Backspace do not re-announce the field. `aria-autocomplete` is mirrored only when the application explicitly sets `Node::set_auto_complete`.
 - **IME & focus coordination:** Clicking or typing directly on `<canvas>` leaves focus on `<canvas>` / `eframe::TextAgent`; when editing inside a mirrored DOM `<input>` / `<textarea>`, `InputEvent.isComposing` pauses `egui` value sync until `compositionend` commits.
@@ -120,7 +122,7 @@ See [examples/demo/README.md](examples/demo/README.md) to run the interactive `e
 
 - **Headings are not focusable in egui.** A heading's element is recreated when its level changes. Focus is only lost if a focused element is recreated, and egui does not give headings focus, so this does not occur in practice. The demo's section heading is covered by an end-to-end test.
 - **Screen reader speech is not automated.** The `e2e/README.md` manual script covers NVDA and VoiceOver checks that the suite cannot.
-- **`egui 0.35` / `0.36` upstream metadata:** On `egui 0.35` and `0.36`, `egui` itself does not emit `is_expanded` on `CollapsingHeader`, `read_only` on `&str` `TextEdit`, or `ListBox` roles on `ComboBox` popups (`TextEdit` DOM editing, focus, scroll actions, buttons, checkboxes, and sliders all work across `0.35`–`0.37`).
+- **`egui 0.35` / `0.36` upstream metadata:** On `egui 0.35` and `0.36`, `egui` itself does not emit `is_expanded` on `CollapsingHeader`, `read_only` on `&str` `TextEdit`, or `ListBox` roles on `ComboBox` popups (`TextEdit` DOM editing, focus, scroll actions, buttons, checkboxes, and sliders all work across `0.35`–`0.38`).
 - **Role coverage:** Core interactive controls (`Button` including toggle `aria-pressed`, `DisclosureTriangle`, `Tab`/`TabList`/`TabPanel`, `Menu`/`MenuBar`/`MenuItem*`, `CheckBox` including mixed tri-state, `Switch`, `RadioButton`/`RadioGroup`, `ComboBox`/`EditableComboBox` with `ListBox`/`option`, `Table`/`Grid`/`TreeGrid` with `Row`/`Cell`/`GridCell`/`Header`, `Tree`/`TreeItem`, `Slider` stepped and unstepped, `SpinButton`/`DragValue`, `ProgressIndicator`, single-line, multiline, and password `TextEdit`, `Label`, `Image`, `Link`, landmarks, `Window`, `Dialog`/`AlertDialog` with `aria-modal` + `inert`, `Alert`/`Status` with `aria-live`, headings with `aria-level`, and lists) and rich ARIA metadata (`aria-required`, `aria-invalid`, `aria-errormessage`, `aria-describedby`, `aria-activedescendant`, `aria-orientation`, `aria-posinset`, `aria-setsize`, `aria-rowcount`/`aria-colcount`, `aria-rowindex`/`aria-colindex`) are mirrored with hierarchy context guards.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.

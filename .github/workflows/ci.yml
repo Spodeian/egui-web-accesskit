@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, egui-0.36, egui-0.35]
+    branches: [main, egui-0.37, egui-0.36, egui-0.35]
   pull_request:
   workflow_dispatch:
 
