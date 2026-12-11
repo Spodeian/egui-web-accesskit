@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// tools/local-ci.sh gives each run on this machine its own port.
+const port = Number(process.env.E2E_PORT ?? 4173);
 const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../examples/demo/dist");
 const mime = {
   ".html": "text/html; charset=utf-8",
@@ -29,6 +31,6 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-server.listen(4173, "127.0.0.1", () => {
-  console.log("Serving demo dist at http://127.0.0.1:4173");
+server.listen(port, "127.0.0.1", () => {
+  console.log(`Serving demo dist at http://127.0.0.1:${port}`);
 });

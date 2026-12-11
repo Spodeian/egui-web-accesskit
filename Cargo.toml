@@ -55,3 +55,7 @@ web-sys = { version = "0.3", features = [
     "ShadowRoot",
     "Window",
 ] }
+
+[profile.dev]
+# Enough for line numbers in backtraces. tools/local-ci.sh uses the same setting.
+debug = "line-tables-only"
