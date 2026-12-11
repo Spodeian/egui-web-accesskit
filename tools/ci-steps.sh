@@ -16,7 +16,9 @@ else
 fi
 fresh "licences and advisories" cargo deny --all-features check licenses advisories
 if command -v cargo-semver-checks >/dev/null; then
-  slow fresh "semver" cargo semver-checks check-release --baseline-rev origin/main
+  # The target folder is outside the checkout because the deep paths in it pass Windows' 260
+  # characters in a worktree; sharing it also keeps the build of main between worktrees.
+  slow fresh "semver" env CARGO_TARGET_DIR="$HOME/.cache/local-ci/semver" cargo semver-checks check-release --baseline-rev origin/main
 else
   slow missing "semver" cargo-semver-checks
 fi
