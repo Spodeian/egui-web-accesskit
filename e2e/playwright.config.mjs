@@ -4,6 +4,9 @@ import { defineConfig } from "@playwright/test";
 // (for example https://<owner>.github.io/egui-web-accesskit/main/) and no local server is started.
 const liveBaseUrl = process.env.PW_BASE_URL;
 
+// tools/local-ci.sh gives each run on this machine its own port.
+const port = Number(process.env.E2E_PORT ?? 4173);
+
 export default defineConfig({
   testDir: "./tests",
   testMatch: liveBaseUrl ? "smoke.spec.mjs" : "accesskit.spec.mjs",
@@ -12,7 +15,7 @@ export default defineConfig({
   retries: 0,
   reporter: [["list"], ["html", { open: "never", outputFolder: "playwright-report" }]],
   use: {
-    baseURL: liveBaseUrl ?? "http://127.0.0.1:4173",
+    baseURL: liveBaseUrl ?? `http://127.0.0.1:${port}`,
     headless: true,
     trace: "off",
   },
@@ -55,7 +58,7 @@ export default defineConfig({
     ? undefined
     : {
         command: "node serve.mjs",
-        url: "http://127.0.0.1:4173",
+        url: `http://127.0.0.1:${port}`,
         reuseExistingServer: false,
       },
 });
