@@ -214,7 +214,7 @@ pub(crate) fn dom_attributes(
     let role = effective_role_for(spec);
     let range_aria = matches!(
         role,
-        Some("slider" | "spinbutton" | "progressbar" | "scrollbar" | "meter")
+        Some("slider" | "spinbutton" | "progressbar" | "scrollbar" | "meter" | "separator")
     ) || matches!(spec.input_type, Some("range" | "number"));
     let flag = |on: bool, value: &str| on.then(|| value.to_owned());
     let range_number = |n: Option<f64>| range_aria.then_some(n).flatten().map(|v| v.to_string());
@@ -581,6 +581,28 @@ mod tests {
         let changes: Vec<_> = attribute_changes(Some(&old), &new).collect();
         for name in ["min", "max", "step"] {
             assert!(changes.contains(&(name, None)), "{name} must be removed");
+        }
+    }
+
+    #[test]
+    fn a_resize_handle_states_its_value_and_range() {
+        // ARIA requires a value on a focusable separator, and egui gives panel handles one.
+        let mut handle = spec(DomTag::Div, Some("separator"));
+        handle.focusable = true;
+        handle.numeric_value = Some(0.25);
+        handle.numeric_min = Some(0.0);
+        handle.numeric_max = Some(1.0);
+        let attributes = dom_attributes(&handle, None, 1);
+        let changes: Vec<_> = attribute_changes(None, &attributes).collect();
+        for (name, value) in [
+            ("aria-valuenow", "0.25"),
+            ("aria-valuemin", "0"),
+            ("aria-valuemax", "1"),
+        ] {
+            assert!(
+                changes.contains(&(name, Some(value))),
+                "{name} must be {value}: {changes:?}"
+            );
         }
     }
 

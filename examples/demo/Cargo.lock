@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "egui-web-accesskit"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "accesskit_consumer",
  "egui",
