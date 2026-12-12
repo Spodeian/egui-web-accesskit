@@ -10,6 +10,12 @@ The crate versions mirror `egui`'s minor version:
 
 ## Unreleased
 
+## 0.38.1
+
+### Fixed
+- A panel's resize handle now states its value and range (`aria-valuenow`, `aria-valuemin`,
+  `aria-valuemax`), which ARIA requires of a focusable separator.
+
 ## 0.38.0
 
 ### Changed
