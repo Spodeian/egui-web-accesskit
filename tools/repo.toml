@@ -1,4 +1,4 @@
-# This repo's settings (ecosystem plan ง18.8). Classes decide what changed lines need (ง18.2):
+# This repo's settings (ecosystem plan ยง18.8). Classes decide what changed lines need (ยง18.2):
 # the longest matching path wins, and anything not listed is standard.
 kind = "library"
 live_client_site = false
