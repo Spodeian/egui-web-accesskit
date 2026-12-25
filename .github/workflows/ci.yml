@@ -242,7 +242,8 @@ jobs:
   deploy:
     name: Publish the demo page (latest main only)
     needs: [check, licenses, e2e]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # A fork has no Pages site.
+    if: github.repository_owner == 'Spodeian' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
