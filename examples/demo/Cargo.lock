@@ -749,8 +749,8 @@ dependencies = [
 
 [[package]]
 name = "egui-focus-recovery"
-version = "0.38.0"
-source = "git+https://github.com/Spodeian/egui-focus-recovery?tag=v0.38.0#6fbf93543e8c9590b7a5732f64fda78cdb06446f"
+version = "0.38.1"
+source = "git+https://github.com/Spodeian/egui-focus-recovery?tag=v0.38.1#50ea67b433ebea85532b16a4728009bb852d76c1"
 dependencies = [
  "egui",
 ]
