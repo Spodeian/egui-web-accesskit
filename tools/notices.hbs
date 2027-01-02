@@ -1,0 +1,22 @@
+THIRD-PARTY NOTICES
+
+This software includes the third-party material below. It belongs to its owners
+and keeps its own licence.
+
+The Rust standard library, Copyright (c) The Rust Project Contributors, is used
+under the MIT licence or the Apache License 2.0.
+{{#each crates}}
+@dir {{{package.manifest_path}}}
+{{/each}}
+{{#each licenses}}
+
+========================================================================
+{{{name}}}
+========================================================================
+Used by:
+{{#each used_by}}
+- {{{crate.name}}}{{#if crate.repository}} {{{crate.repository}}}{{/if}}{{#each crate.authors}} [{{{this}}}]{{/each}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
