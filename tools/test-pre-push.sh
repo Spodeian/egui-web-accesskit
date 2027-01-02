@@ -122,8 +122,20 @@ commit work >/dev/null
 expect 1 "unpushed work is not released" release
 git push -q origin dev
 expect 1 "a gap stops a release" release
+cp "$here/tools/coverage.sh" tools/ # checks repo.toml once there is one
+gap_listed() { # check, review date
+  printf '[[gap]]\ncheck = "%s"\nreason = "none here"\nreview = "%s"\n' "$1" "$2" >tools/repo.toml
+  commit "listed $1 $2" >/dev/null && git push -q origin dev
+}
+gap_listed other 2999-01-01
+expect 1 "another check's listing does not cover it" release
+gap_listed browser 2000-01-01
+expect 1 "a gap past its review date stops a release" release
+gap_listed browser soon
+expect 1 "a gap without a readable review date stops a release" release
 if merged; then echo "FAILED: merged despite a refusal"; exit 1; fi
-expect 0 "unless the user accepts it" release --accept-gaps
+gap_listed browser 2999-01-01
+expect 0 "a gap listed in date does not" release
 expect 0 "the checked commit is the one merged" merged
 echo 'step "no" false' >tools/ci-steps.sh
 commit red >/dev/null && git push -q origin dev
@@ -135,16 +147,47 @@ git checkout -q dev
 expect 1 "main has changes dev lacks" release
 git merge -q -m back main && git push -q origin dev
 expect 0 "until dev takes them" release
+# Mutation tests of changed critical code, with a stand-in cargo that exits as told.
+printf '#!/bin/sh\n[ "$2" = --version ] && exit "$(cat "%s-have")"\necho "$*" >>"%s-mutants"\nexit "$(cat "%s-mutants-status")"\n' \
+  "$tmp" "$tmp" "$tmp" >bin/cargo
+chmod +x bin/cargo
+trap 'rm -rf "$tmp" "$tmp-wt" "$tmp-slots" "$tmp-origin" "$tmp-gh" "$tmp-have" "$tmp-mutants" "$tmp-mutants-status"' EXIT
+mutants() { # --version's status, the run's status
+  echo "$1" >"$tmp-have" && echo "$2" >"$tmp-mutants-status"
+  : >"$tmp-mutants"
+}
+printf '[classes]\ncritical = ["core/"]\n' >tools/repo.toml
+mkdir core && echo "fn a() {}" >core/a.rs
+commit critical >/dev/null && git push -q origin dev
+expect 1 "a base git cannot read is not an empty diff" bash tools/coverage.sh critical nosuchref
+mutants 0 2
+expect 1 "a surviving mutant stops a release" release
+grep -q "mutants --in-diff" "$tmp-mutants" || { echo "FAILED: mutants did not run"; exit 1; }
+mutants 0 3
+expect 0 "a mutant that only hangs a test does not" release
+mutants 1 0
+expect 1 "changed critical code needs cargo-mutants" release
+printf '[[gap]]\ncheck = "mutation tests"\nreason = "none here"\nreview = "2999-01-01"\n' >>tools/repo.toml
+commit "listed mutants" >/dev/null && git push -q origin dev
+expect 0 "unless its absence is listed" release
+git checkout -q main && git merge -q dev && git push -q --no-verify origin main && git checkout -q dev
+mutants 0 2
+expect 0 "nothing critical changed since main, so nothing to mutate" release
+[ ! -s "$tmp-mutants" ] || { echo "FAILED: mutants ran"; exit 1; }
+echo 'exit 1' >tools/release-steps.sh
+commit steps >/dev/null && git push -q origin dev
+expect 1 "a repo's own release step can stop it" release
 echo "release: all cases pass"
 
-# Only in spodeian-core: the hook that projects get, with a stand-in cargo.
-[ -f "$here/crates/spodeian-site/templates/pre-push" ] || exit 0
+# Only where a crate ships the hook that projects get, with a stand-in cargo.
+hook=$(ls "$here"/crates/*/templates/pre-push 2>/dev/null | head -n 1)
+[ -n "$hook" ] || exit 0
 mkdir -p bin target/ci
 printf '#!/bin/sh\necho "pass e2e" >"target/ci/$(git rev-parse HEAD)"\n' >bin/cargo
 chmod +x bin/cargo
 PATH="$tmp/bin:$PATH"
 git checkout -qf "$unchecked"
-cp "$here/crates/spodeian-site/templates/pre-push" .githooks/
+cp "$hook" .githooks/
 expect 0 "a project push to main runs the checks" push "$unchecked" main
 echo pass >"target/ci/$good"
 expect 1 "a project record without e2e is not enough" push "$good" main

@@ -4,9 +4,15 @@
 #
 #   bash tools/coverage.sh check               repo.toml has only known keys
 #   bash tools/coverage.sh gate <lcov> <base>  lines changed since <base> meet their figure
+#   bash tools/coverage.sh judged <base>       "no" if gate would have no figure to meet
+#   bash tools/coverage.sh critical <base>     the diff of the critical .rs files changed since <base>
+#   bash tools/coverage.sh total <lcov>        no more than a point below repo.toml's coverage
+#   bash tools/coverage.sh clean <target>      removes a coverage build folder cargo cannot clean
 #
+# A hunk whose only change is adding "const" before "fn" needs no test: the run time is the same.
 # A line that can't sensibly be tested carries "// no-cover: reason". A changed critical file that
-# no test builds (wasm only, a feature off, build.rs) fails unless it says "// no-cover-file: reason".
+# no test builds (wasm only, a feature off, build.rs) fails unless it says "// no-cover-file: reason"
+# or has nothing to run (no function, closure or macro call: re-exports, types, constants).
 # shortcut: in a file that is partly built, lines left out of the build are not judged.
 set -euo pipefail
 toml=tools/repo.toml
@@ -20,7 +26,64 @@ classes() {
     { while (match($0, /"[^"]*"/)) { print name, substr($0, RSTART + 1, RLENGTH - 2); $0 = substr($0, RSTART + RLENGTH) } }'
 }
 
+# "class file" for each file named on the first column of standard input.
+kinds() {
+  awk -v classes="$(classes)" '
+    BEGIN { n = split(classes, rows, "\n"); for (i = 1; i <= n; i++) { split(rows[i], part, " "); class[part[2]] = part[1] } }
+    NF {
+      kind = "standard"; best = -1
+      for (p in class) if (index($1, p) == 1 && length(p) > best) { best = length(p); kind = class[p] }
+      print kind, $1
+    }'
+}
+
+# "file line" for each changed line that wants a test.
+changed_lines() {
+    # Test code is not judged, nor are lines with nothing to run, such as a lone attribute.
+    git diff -U0 --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$1" -- '*.rs' |
+      tr -d '\r' | awk '
+      # Prints what the hunk added, unless all it did was add "const" to functions.
+      function flush() {
+        if (consts(now) <= consts(was) || (was now) ~ /\/\/|\/\*|"/ || bare(was) != bare(now)) printf "%s", held
+        was = now = held = ""
+      }
+      function consts(s) { return gsub(/const[ \t]+(unsafe[ \t]+)?fn /, "", s) }
+      # Ignores layout, so a signature rustfmt wraps differently still matches. Layout can change
+      # what runs beside a comment or inside a string, so flush() judges hunks that hold either.
+      function bare(s) {
+        gsub(/[ \t]+/, " ", s)
+        gsub(/const (unsafe )?fn /, "\001&", s)
+        gsub(/\001const /, "", s)
+        gsub(/ /, "", s)
+        gsub(/,\)/, ")", s)
+        return s
+      }
+      !/^\+/ || /^\+\+\+ / {
+        if (/^-/ && !/^--- /) { was = was " " substr($0, 2); next }
+        flush()
+      }
+      /^\+\+\+ / {
+        file = substr($0, 7)
+        test = file ~ /(^|\/)(tests|benches|examples)\// || file ~ /(^|\/|_)tests?\.rs$/
+        next
+      }
+      /^@@/ { split($3, at, ","); line = substr(at[1], 2) + 0; next }
+      /^\+/ {
+        now = now " " substr($0, 2)
+        if (!test && $0 !~ /\/\/ no-cover: ./ &&
+            $0 !~ /^\+[ \t]*($|\/\/|(pub(\([a-z]+\))? )?(use|mod) )/ &&
+            $0 !~ /^\+[ \t]*#!?\[[A-Za-z0-9_:]+([ \t]*\(.*\)|[ \t]*=[ \t]*"[^"]*")?\][ \t\r]*$/) held = held file " " line "\n"
+        line++
+      }
+      END { flush() }'
+}
+
 case ${1:-} in
+  # cargo cannot clean a folder that has lost its tag, and cargo-llvm-cov then counts stale results.
+  clean)
+    cov=$2/llvm-cov-target
+    [ ! -d "$cov" ] || [ -f "$cov/CACHEDIR.TAG" ] || rm -rf "$cov"
+    ;;
   check)
     tr -d '\r' <"$toml" | awk '
       { sub(/[ \t]*#.*/, "") }
@@ -38,22 +101,36 @@ case ${1:-} in
       }
       END { exit bad }'
     ;;
+  total)
+    want=$(tr -d '\r' <"$toml" | sed -nE 's/^coverage *= *([0-9]+).*/\1/p')
+    [ -n "$want" ] || exit 0
+    awk -F: -v want="$want" '
+      /^LF:/ { found += $2 }
+      /^LH:/ { hit += $2 }
+      END {
+        if (!found) { print "the coverage report has no line totals"; exit 1 }
+        pct = 100 * hit / found
+        printf "total: %.1f%% of lines covered, repo.toml says %d%%\n", pct, want
+        exit pct < want - 1
+      }' "$2"
+    ;;
+  judged)
+    if kinds <<<"$(changed_lines "$2")" | grep -qE '^(critical|standard) '; then echo yes; else echo no; fi
+    ;;
+  critical)
+    # Read first: a git failure inside <(...) would pass as "nothing changed".
+    names=$(git diff --name-only "$2" -- '*.rs')
+    files=()
+    while read -r kind f; do
+      [ "$kind" != critical ] || files+=("$f")
+    done < <(tr -d '\r' <<<"$names" | kinds)
+    # With no file named, git would show every change.
+    [ ${#files[@]} = 0 ] ||
+      git diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$2" -- "${files[@]}"
+    ;;
   gate)
     lcov=$2 base=$3
-    # Test code is not judged, nor are lines with nothing to run.
-    changed=$(git diff -U0 --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$base" -- '*.rs' |
-      tr -d '\r' | awk '
-      /^\+\+\+ / {
-        file = substr($0, 7)
-        test = file ~ /(^|\/)(tests|benches|examples)\// || file ~ /(^|\/|_)tests?\.rs$/
-        next
-      }
-      /^@@/ { split($3, at, ","); line = substr(at[1], 2) + 0; next }
-      /^\+/ {
-        if (!test && $0 !~ /\/\/ no-cover: ./ &&
-            $0 !~ /^\+[ \t]*($|\/\/|(pub(\([a-z]+\))? )?(use|mod) )/) print file " " line
-        line++
-      }')
+    changed=$(changed_lines "$base")
     [ -n "$changed" ] || exit 0
     awk -v classes="$(classes)" -v root="$(git rev-parse --show-toplevel)" '
       function kind_of(f,   p, best, kind) {
@@ -61,10 +138,17 @@ case ${1:-} in
         for (p in class) if (index(f, p) == 1 && length(p) > best) { best = length(p); kind = class[p] }
         return kind
       }
-      function excused(f,   l, found) {
-        while ((getline l < f) > 0) if (l ~ /\/\/ no-cover-file: ./) found = 1
+      function excused(f,   l, found, read, runs) {
+        while ((getline l < f) > 0) {
+          read = 1
+          if (l ~ /\/\/ no-cover-file: ./) found = 1
+          gsub(/"([^"\\]|\\.)*"/, "\"\"", l) # a "//" inside a string is not a comment
+          sub(/\/\/.*/, "", l)
+          # A function, a closure or a macro call (which can expand to either) is code to run.
+          if (l ~ /(^|[^A-Za-z0-9_])fn[ \t<(]|\||[A-Za-z_][A-Za-z0-9_]*![ \t]*[({[]/) runs = 1
+        }
         close(f)
-        return found
+        return found || (read && !runs)
       }
       BEGIN {
         n = split(classes, rows, "\n")
@@ -105,5 +189,5 @@ case ${1:-} in
         exit bad
       }' <(printf '%s\n' "$changed") "$lcov"
     ;;
-  *) echo "usage: bash tools/coverage.sh check | gate <lcov> <base>" >&2; exit 2 ;;
+  *) echo "usage: bash tools/coverage.sh check | gate <lcov> <base> | judged <base> | critical <base> | total <lcov> | clean <target>" >&2; exit 2 ;;
 esac
